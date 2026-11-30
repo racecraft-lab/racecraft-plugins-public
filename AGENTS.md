@@ -1,6 +1,6 @@
 # Repository Agent Instructions
 
-The shared agent contract for Codex, Claude Code, Gemini, and Copilot. It loads
+The shared agent contract for Codex, Claude Code, Antigravity, and Copilot. It loads
 into every session, so it holds durable behavior only: no release history,
 workflow runbooks, generated-plan exhaust, or long plugin internals. Keep it
 under 200 lines; put detail in the docs listed under Read When Relevant.
@@ -324,9 +324,8 @@ in step.
 ## 13. Agent File Hygiene
 
 - `AGENTS.md` is the only authored agent-instruction source in each scoped
-  directory. `GEMINI.md` files only import the sibling `AGENTS.md`.
-- Do not add a `CLAUDE.md`: Claude Code reads `AGENTS.md` directly. Put
-  Claude-only guidance in your own `~/.claude/rules/`, not in this repository.
+  directory. Any `CLAUDE.md` wrapper consists of a single import of its sibling
+  `AGENTS.md`. Keep personal Claude guidance in `~/.claude/rules/`.
 - `REVIEW.md` lives only at the root and is injected verbatim into review
   agents. It does not expand `@` imports, so write rules into it directly.
 - No feature plans, release notes, implementation transcripts, or detailed

@@ -16,7 +16,7 @@ if str(LIB_DIR) not in sys.path:
 from test_result import run_counted
 
 EXPECTED_AGENT_DIRS = (Path('.'), Path('speckit-pro'), Path('tests/speckit-pro'), Path('docs-site'))
-GEMINI_WRAPPER = '@./AGENTS.md\n'
+CLAUDE_IMPORTS = {'@AGENTS.md', '@./AGENTS.md'}
 COPILOT_POINTER = '# Copilot Instructions\n\nFollow the repository agent contract in `AGENTS.md`. Do not maintain separate\nCopilot-specific project rules here.\n'
 AGENT_CONTEXT_BUDGET_BYTES = 32768
 SKIP_DIR_NAMES = {'.git', '.mypy_cache', '.pytest_cache', '.specify', '.worktrees', 'dist', 'node_modules'}
@@ -24,7 +24,7 @@ SKIP_PREFIXES = (
     Path('.native-eval-output'),
     Path('docs-site/src/content/docs/reference'),
 )
-INSTRUCTION_NAMES = {'AGENTS.md', 'CLAUDE.md', 'GEMINI.md'}
+INSTRUCTION_NAMES = {'AGENTS.md', 'CLAUDE.md'}
 FORBIDDEN_AGENT_PHRASES = ('<!-- SPECKIT START -->', '<!-- SPECKIT END -->', 'Auto-generated from feature plans', '## Active Technologies', '## Recent Changes', '### Test Layers')
 
 def _display(path: Path) -> str:
@@ -62,20 +62,11 @@ def collect_errors(repo_root: Path) -> list[str]:
         expected = ', '.join((_display(path / 'AGENTS.md') for path in sorted(expected_dirs)))
         actual = ', '.join((_display(path) for path in files['AGENTS.md'])) or '<none>'
         errors.append(f'AGENTS.md files must be exactly [{expected}], got [{actual}]')
-    for directory in sorted(expected_dirs):
-        agents = directory / 'AGENTS.md'
-        gemini = directory / 'GEMINI.md'
-        if not (repo_root / agents).is_file():
-            continue
-        if not (repo_root / gemini).is_file():
-            errors.append(f'missing Gemini wrapper: {_display(gemini)}')
-        elif _read(repo_root, gemini) != GEMINI_WRAPPER:
-            errors.append(f'{_display(gemini)} must contain only {GEMINI_WRAPPER.strip()!r}')
-    extras = sorted(set(files['GEMINI.md']) - {directory / 'GEMINI.md' for directory in expected_dirs})
-    if extras:
-        errors.append(f"unexpected GEMINI.md files: {', '.join((_display(path) for path in extras))}")
     for path in files['CLAUDE.md']:
-        errors.append(f'{_display(path)} must not exist: Claude Code reads AGENTS.md directly')
+        if path.parent not in agent_dirs:
+            errors.append(f'{_display(path)} needs a sibling AGENTS.md')
+        elif _read(repo_root, path).removesuffix('\n') not in CLAUDE_IMPORTS:
+            errors.append(f'{_display(path)} must only import its sibling AGENTS.md')
     total_bytes = 0
     for path in files['AGENTS.md']:
         text = _read(repo_root, path)
@@ -96,7 +87,7 @@ class ValidateAgentInstructions(unittest.TestCase):
 
     def test_agent_instruction_files_do_not_drift(self) -> None:
         errors = collect_errors(REPO_ROOT)
-        with self.subTest(msg='agent instruction files have canonical wrapper shape'):
+        with self.subTest(msg='agent instruction files follow the repository layout'):
             self.assertFalse(errors, '\n'.join(errors))
 
 

@@ -11,7 +11,7 @@ SpecKit Pro validation layers and test-only files.
 
 - **Public path:** `/racecraft-plugins-public/reference/tests/`
 - **Generated output:** `docs-site/src/content/docs/reference/tests.md`
-- **Records:** 20
+- **Records:** 19
 
 ## Navigation Summary
 
@@ -19,7 +19,6 @@ SpecKit Pro validation layers and test-only files.
 - tests/speckit-pro/check-toolchain.py
 - tests/speckit-pro/evals
 - tests/speckit-pro/fixtures
-- tests/speckit-pro/GEMINI.md
 - tests/speckit-pro/layer1-structural
 - tests/speckit-pro/layer2-trigger
 - tests/speckit-pro/layer3-functional
@@ -378,28 +377,6 @@ SpecKit Pro validation layers and test-only files.
 
 - These files are validation evidence only; DOC-007 does not change test semantics unless a docs-site validation need explicitly requires it.
   - Based on: `tests/speckit-pro/fixtures/codex-enforcement-probe/evidence.md`, `tests/speckit-pro/fixtures/codex-enforcement-probe/run-hook-probe.py`, `tests/speckit-pro/fixtures/codex-enforcement-probe/run-probe.py`
-
-### tests/speckit-pro/GEMINI.md
-
-- **Purpose:** Validation files in GEMINI.md.
-- **Classification:** `test-only`
-- **Platform concept:** SpecKit Pro validation layer
-- **Claude Code:** tests/speckit-pro/GEMINI.md
-- **Codex:** tests/speckit-pro/GEMINI.md
-- **Runtime difference:** Layer 1 includes separate Claude Code and Codex structural checks where the repository has runtime-specific plugin surfaces.
-
-#### Source Facts
-
-- tests/speckit-pro/GEMINI.md is checked in under the SpecKit Pro test suite. Source refs: `tests/speckit-pro/GEMINI.md`.
-
-#### Sources
-
-- [tests/speckit-pro/GEMINI.md](https://github.com/racecraft-lab/racecraft-plugins-public/blob/main/tests/speckit-pro/GEMINI.md)
-
-#### Inferred Notes
-
-- These files are validation evidence only; DOC-007 does not change test semantics unless a docs-site validation need explicitly requires it.
-  - Based on: `tests/speckit-pro/GEMINI.md`
 
 ### tests/speckit-pro/layer1-structural
 

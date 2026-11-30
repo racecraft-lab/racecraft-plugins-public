@@ -58,7 +58,6 @@ def write_valid_agent_instruction_tree(root: Path) -> None:
         target = root / directory
         target.mkdir(parents=True, exist_ok=True)
         (target / "AGENTS.md").write_text("# Rules\n\nKeep this short.\n", encoding="utf-8")
-        (target / "GEMINI.md").write_text(instructions.GEMINI_WRAPPER, encoding="utf-8")
     copilot = root / ".github" / "copilot-instructions.md"
     copilot.parent.mkdir(parents=True, exist_ok=True)
     copilot.write_text(instructions.COPILOT_POINTER, encoding="utf-8")
@@ -88,14 +87,21 @@ class StructuralRegressionTests(unittest.TestCase):
             write_valid_agent_instruction_tree(root)
             self.assertEqual([], instructions.collect_errors(root))
 
+            for wrapper in ("@AGENTS.md\n", "@./AGENTS.md\n"):
+                with self.subTest(wrapper=wrapper):
+                    (root / "CLAUDE.md").write_text(wrapper, encoding="utf-8")
+                    self.assertEqual([], instructions.collect_errors(root))
+
     def test_agent_instruction_validator_rejects_claude_drift(self) -> None:
         for directory in instructions.EXPECTED_AGENT_DIRS:
             with self.subTest(directory=directory.as_posix()), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 write_valid_agent_instruction_tree(root)
-                (root / directory / "CLAUDE.md").write_text("@./AGENTS.md\n", encoding="utf-8")
-                errors = "\n".join(instructions.collect_errors(root))
-                self.assertIn(f"{(directory / 'CLAUDE.md').as_posix()} must not exist", errors)
+                wrapper = directory / "CLAUDE.md"
+                (root / wrapper).write_text("@./AGENTS.md\n\n# Separate rules\n", encoding="utf-8")
+                self.assertIn(f"{wrapper.as_posix()} must only import its sibling AGENTS.md", instructions.collect_errors(root))
+                (root / wrapper).with_name("AGENTS.md").unlink()
+                self.assertIn(f"{wrapper.as_posix()} needs a sibling AGENTS.md", instructions.collect_errors(root))
 
     def test_agent_instruction_validator_rejects_unexpected_agent_scope(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
