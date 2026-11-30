@@ -97,9 +97,9 @@ config files can be polished indefinitely.
 - Deterministic ordering is preserved anywhere reference content is generated.
 - Docs commands stay rooted: `pnpm --dir docs-site <script>` from the repository
   root, not a bare command inside `docs-site/`.
-- Keep authored agent instructions in `AGENTS.md` in each scoped directory.
-  Check that any `CLAUDE.md` wrapper contains a single import of its sibling
-  `AGENTS.md`.
+- Agent instruction files stay within their contract: `AGENTS.md` is the only
+  authored source per scoped directory, Antigravity reads it directly,
+  and no `CLAUDE.md` exists because Claude Code reads `AGENTS.md` directly.
 
 ## Verification bar
 

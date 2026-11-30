@@ -87,21 +87,14 @@ class StructuralRegressionTests(unittest.TestCase):
             write_valid_agent_instruction_tree(root)
             self.assertEqual([], instructions.collect_errors(root))
 
-            for wrapper in ("@AGENTS.md\n", "@./AGENTS.md\n"):
-                with self.subTest(wrapper=wrapper):
-                    (root / "CLAUDE.md").write_text(wrapper, encoding="utf-8")
-                    self.assertEqual([], instructions.collect_errors(root))
-
     def test_agent_instruction_validator_rejects_claude_drift(self) -> None:
         for directory in instructions.EXPECTED_AGENT_DIRS:
             with self.subTest(directory=directory.as_posix()), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 write_valid_agent_instruction_tree(root)
-                wrapper = directory / "CLAUDE.md"
-                (root / wrapper).write_text("@./AGENTS.md\n\n# Separate rules\n", encoding="utf-8")
-                self.assertIn(f"{wrapper.as_posix()} must only import its sibling AGENTS.md", instructions.collect_errors(root))
-                (root / wrapper).with_name("AGENTS.md").unlink()
-                self.assertIn(f"{wrapper.as_posix()} needs a sibling AGENTS.md", instructions.collect_errors(root))
+                (root / directory / "CLAUDE.md").write_text("@./AGENTS.md\n", encoding="utf-8")
+                errors = "\n".join(instructions.collect_errors(root))
+                self.assertIn(f"{(directory / 'CLAUDE.md').as_posix()} must not exist", errors)
 
     def test_agent_instruction_validator_rejects_unexpected_agent_scope(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -128,6 +121,24 @@ class StructuralRegressionTests(unittest.TestCase):
             authored.write_text("# Unexpected authored scope\n", encoding="utf-8")
             errors = instructions.collect_errors(root)
             self.assertIn("authored/.native-eval-output/AGENTS.md", "\n".join(errors))
+
+
+class GeminiInstructionRegressionTests(unittest.TestCase):
+    def test_agent_instruction_validator_rejects_gemini_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_valid_agent_instruction_tree(root)
+            (root / "docs").mkdir()
+            cases = (
+                ("docs-site/GEMINI.md", "@./AGENTS.md\n"),
+                ("docs/GEMINI.md", "# Separate rules\n"),
+            )
+            for path, contents in cases:
+                (root / path).write_text(contents, encoding="utf-8")
+            errors = "\n".join(instructions.collect_errors(root))
+            for path, _ in cases:
+                with self.subTest(path=path):
+                    self.assertIn(f"{path} must not exist", errors)
 
 
 class CodexAgentRegressionTests(unittest.TestCase):
@@ -374,6 +385,7 @@ class RetiredPayloadBuilderTests(unittest.TestCase):
 def main() -> int:
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(StructuralRegressionTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GeminiInstructionRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CodexAgentRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RosterDerivationTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CodexSkillRosterTests))

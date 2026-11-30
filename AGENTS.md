@@ -324,8 +324,9 @@ in step.
 ## 13. Agent File Hygiene
 
 - `AGENTS.md` is the only authored agent-instruction source in each scoped
-  directory. Any `CLAUDE.md` wrapper consists of a single import of its sibling
-  `AGENTS.md`. Keep personal Claude guidance in `~/.claude/rules/`.
+  directory.
+- Do not add a `CLAUDE.md`: Claude Code reads `AGENTS.md` directly. Put
+  Claude-only guidance in your own `~/.claude/rules/`, not in this repository.
 - `REVIEW.md` lives only at the root and is injected verbatim into review
   agents. It does not expand `@` imports, so write rules into it directly.
 - No feature plans, release notes, implementation transcripts, or detailed

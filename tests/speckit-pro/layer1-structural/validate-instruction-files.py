@@ -16,7 +16,6 @@ if str(LIB_DIR) not in sys.path:
 from test_result import run_counted
 
 EXPECTED_AGENT_DIRS = (Path('.'), Path('speckit-pro'), Path('tests/speckit-pro'), Path('docs-site'))
-CLAUDE_IMPORTS = {'@AGENTS.md', '@./AGENTS.md'}
 COPILOT_POINTER = '# Copilot Instructions\n\nFollow the repository agent contract in `AGENTS.md`. Do not maintain separate\nCopilot-specific project rules here.\n'
 AGENT_CONTEXT_BUDGET_BYTES = 32768
 SKIP_DIR_NAMES = {'.git', '.mypy_cache', '.pytest_cache', '.specify', '.worktrees', 'dist', 'node_modules'}
@@ -24,7 +23,7 @@ SKIP_PREFIXES = (
     Path('.native-eval-output'),
     Path('docs-site/src/content/docs/reference'),
 )
-INSTRUCTION_NAMES = {'AGENTS.md', 'CLAUDE.md'}
+INSTRUCTION_NAMES = {'AGENTS.md', 'CLAUDE.md', 'GEMINI.md'}
 FORBIDDEN_AGENT_PHRASES = ('<!-- SPECKIT START -->', '<!-- SPECKIT END -->', 'Auto-generated from feature plans', '## Active Technologies', '## Recent Changes', '### Test Layers')
 
 def _display(path: Path) -> str:
@@ -62,11 +61,10 @@ def collect_errors(repo_root: Path) -> list[str]:
         expected = ', '.join((_display(path / 'AGENTS.md') for path in sorted(expected_dirs)))
         actual = ', '.join((_display(path) for path in files['AGENTS.md'])) or '<none>'
         errors.append(f'AGENTS.md files must be exactly [{expected}], got [{actual}]')
+    for path in files['GEMINI.md']:
+        errors.append(f'{_display(path)} must not exist: AGENTS.md is the only instruction file; Antigravity reads it directly')
     for path in files['CLAUDE.md']:
-        if path.parent not in agent_dirs:
-            errors.append(f'{_display(path)} needs a sibling AGENTS.md')
-        elif _read(repo_root, path).removesuffix('\n') not in CLAUDE_IMPORTS:
-            errors.append(f'{_display(path)} must only import its sibling AGENTS.md')
+        errors.append(f'{_display(path)} must not exist: Claude Code reads AGENTS.md directly')
     total_bytes = 0
     for path in files['AGENTS.md']:
         text = _read(repo_root, path)
