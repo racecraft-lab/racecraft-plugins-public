@@ -58,7 +58,6 @@ def write_valid_agent_instruction_tree(root: Path) -> None:
         target = root / directory
         target.mkdir(parents=True, exist_ok=True)
         (target / "AGENTS.md").write_text("# Rules\n\nKeep this short.\n", encoding="utf-8")
-        (target / "GEMINI.md").write_text(instructions.GEMINI_WRAPPER, encoding="utf-8")
     copilot = root / ".github" / "copilot-instructions.md"
     copilot.parent.mkdir(parents=True, exist_ok=True)
     copilot.write_text(instructions.COPILOT_POINTER, encoding="utf-8")
@@ -122,6 +121,24 @@ class StructuralRegressionTests(unittest.TestCase):
             authored.write_text("# Unexpected authored scope\n", encoding="utf-8")
             errors = instructions.collect_errors(root)
             self.assertIn("authored/.native-eval-output/AGENTS.md", "\n".join(errors))
+
+
+class GeminiInstructionRegressionTests(unittest.TestCase):
+    def test_agent_instruction_validator_rejects_gemini_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_valid_agent_instruction_tree(root)
+            (root / "docs").mkdir()
+            cases = (
+                ("docs-site/GEMINI.md", "@./AGENTS.md\n"),
+                ("docs/GEMINI.md", "# Separate rules\n"),
+            )
+            for path, contents in cases:
+                (root / path).write_text(contents, encoding="utf-8")
+            errors = "\n".join(instructions.collect_errors(root))
+            for path, _ in cases:
+                with self.subTest(path=path):
+                    self.assertIn(f"{path} must not exist", errors)
 
 
 class CodexAgentRegressionTests(unittest.TestCase):
@@ -368,6 +385,7 @@ class RetiredPayloadBuilderTests(unittest.TestCase):
 def main() -> int:
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(StructuralRegressionTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GeminiInstructionRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CodexAgentRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RosterDerivationTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CodexSkillRosterTests))
