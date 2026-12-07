@@ -403,10 +403,17 @@ REQUIRED_MANIFEST_ENTRIES = {
     'claude.manifest.json': tuple(f'.claude/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
     'codex.manifest.json': tuple(f'.agents/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
     'speckit.manifest.json': (
+        '.specify/.gitignore',
         '.specify/scripts/bash/check-prerequisites.sh',
         '.specify/scripts/bash/common.sh',
-        '.specify/templates/spec-template.md',
+        '.specify/scripts/bash/create-new-feature.sh',
+        '.specify/scripts/bash/resolve-template.sh',
+        '.specify/scripts/bash/setup-plan.sh',
+        '.specify/scripts/bash/setup-tasks.sh',
+        '.specify/templates/checklist-template.md',
+        '.specify/templates/constitution-template.md',
         '.specify/templates/plan-template.md',
+        '.specify/templates/spec-template.md',
         '.specify/templates/tasks-template.md',
     ),
 }
@@ -463,6 +470,9 @@ def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
 
 
+MERGE_RESET_TOKENS = frozenset({'merge', '-merge', '!merge'})
+
+
 def merge_attribute_rules(text: str) -> list[tuple[str, str]]:
     """Return ordered (pattern, merge_attr) pairs for every rule setting or resetting merge."""
     rules: list[tuple[str, str]] = []
@@ -474,13 +484,15 @@ def merge_attribute_rules(text: str) -> list[tuple[str, str]]:
         if len(parts) < 2:
             continue
         for token in parts[1:]:
-            if token == 'merge' or token == '-merge' or token.startswith('merge='):
+            if token in MERGE_RESET_TOKENS or token.startswith('merge='):
                 rules.append((parts[0], token))
     return rules
 
 
 def _pattern_matches_path(path: str, pattern: str) -> bool:
     normalized = path.rstrip('/')
+    if '/' not in pattern:
+        return fnmatch.fnmatch(Path(normalized).name, pattern)
     if pattern == normalized:
         return True
     if pattern.endswith('/**'):
@@ -489,11 +501,18 @@ def _pattern_matches_path(path: str, pattern: str) -> bool:
     return fnmatch.fnmatch(normalized, pattern)
 
 
+def _rule_overrides_subtree(dir_path: str, pattern: str) -> bool:
+    prefix = dir_path.rstrip('/') + '/'
+    return pattern.startswith(prefix)
+
+
 def path_covered_by_generated_merge(path: str, rules: list[tuple[str, str]]) -> bool:
-    """Last matching merge rule wins (matching git check-attr semantics)."""
+    """Last matching merge rule wins (matching git check-attr, including basename and subtree resets)."""
     effective: str | None = None
     for pattern, attr in rules:
         if _pattern_matches_path(path, pattern):
+            effective = attr
+        elif attr != 'merge=generated' and _rule_overrides_subtree(path, pattern):
             effective = attr
     return effective == 'merge=generated'
 
@@ -550,12 +569,15 @@ class ValidateProcessGitattributes(unittest.TestCase):
                 missing_generated_merge_paths('dist/** merge=generated\n', ('dist', '.claude-plugin/marketplace.json')),
                 ['.claude-plugin/marketplace.json'],
             )
-        with self.subTest(msg='later bare merge override clears merge=generated coverage'):
-            overridden = 'speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n'
-            self.assertEqual(
-                missing_generated_merge_paths(overridden, ('speckit-pro/codex-agents/a.toml',)),
-                ['speckit-pro/codex-agents/a.toml'],
+        with self.subTest(msg='later bare, basename, !merge, and subtree overrides clear coverage'):
+            cases = (
+                ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
+                ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
+                ('.claude-plugin/marketplace.json merge=generated\n.claude-plugin/marketplace.json !merge\n', '.claude-plugin/marketplace.json'),
+                ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
             )
+            for rules_text, target in cases:
+                self.assertEqual(missing_generated_merge_paths(rules_text, (target,)), [target])
 
 
 def main() -> int:
