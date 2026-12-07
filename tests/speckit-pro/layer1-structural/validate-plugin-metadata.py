@@ -320,6 +320,10 @@ def _membership_parity_errors(
         (discovered_set - manifest_set, 'plugin {name} missing from .release-please-manifest.json'),
         (discovered_set - claude_names, 'plugin {name} missing from .claude-plugin/marketplace.json'),
         (discovered_set - codex_names, 'plugin {name} missing from .agents/plugins/marketplace.json'),
+        (package_set - discovered_set, 'stale release-please-config.json package {name} has no plugin directory'),
+        (manifest_set - discovered_set, 'stale .release-please-manifest.json key {name} has no plugin directory'),
+        (claude_names - discovered_set, 'stale .claude-plugin/marketplace.json entry {name} has no plugin directory'),
+        (codex_names - discovered_set, 'stale .agents/plugins/marketplace.json entry {name} has no plugin directory'),
         (package_set - manifest_set, 'release-please-config.json package {name} missing from .release-please-manifest.json'),
         (manifest_set - package_set, '.release-please-manifest.json key {name} missing from release-please-config.json'),
     )
@@ -379,8 +383,8 @@ class ValidateReleaseConfigParity(unittest.TestCase):
                 json.dumps({'name': 'demo-plugin'}),
                 encoding='utf-8',
             )
-            (root / 'release-please-config.json').write_text(json.dumps({'packages': {}}), encoding='utf-8')
-            (root / '.release-please-manifest.json').write_text(json.dumps({}), encoding='utf-8')
+            (root / 'release-please-config.json').write_text(json.dumps({'packages': {'retired-plugin': {}}}), encoding='utf-8')
+            (root / '.release-please-manifest.json').write_text(json.dumps({'retired-plugin': '1.0.0'}), encoding='utf-8')
             (root / '.claude-plugin').mkdir(parents=True)
             (root / '.claude-plugin' / 'marketplace.json').write_text(json.dumps({'plugins': []}), encoding='utf-8')
             (root / '.agents' / 'plugins').mkdir(parents=True)
@@ -390,6 +394,8 @@ class ValidateReleaseConfigParity(unittest.TestCase):
         self.assertIn('plugin demo-plugin missing from .release-please-manifest.json', errors)
         self.assertIn('plugin demo-plugin missing from .claude-plugin/marketplace.json', errors)
         self.assertIn('plugin demo-plugin missing from .agents/plugins/marketplace.json', errors)
+        self.assertIn('stale release-please-config.json package retired-plugin has no plugin directory', errors)
+        self.assertIn('stale .release-please-manifest.json key retired-plugin has no plugin directory', errors)
 
 
 def main() -> int:

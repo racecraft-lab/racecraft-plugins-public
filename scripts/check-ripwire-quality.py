@@ -57,7 +57,7 @@ def parse_regression_count(xml_output: str) -> int | None:
     return int(match.group(1)) if match is not None else None
 
 
-def resolve_base_ref(repo_root: Path, explicit_base: str | None) -> str:
+def resolve_base_ref(repo_root: Path, explicit_base: str | None) -> str | None:
     if explicit_base:
         return explicit_base
     for candidate in ("origin/main", "main"):
@@ -71,7 +71,7 @@ def resolve_base_ref(repo_root: Path, explicit_base: str | None) -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    return "HEAD"
+    return None
 
 
 def evaluate_ripwire_outputs(
@@ -115,6 +115,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     base = resolve_base_ref(args.repo_root, args.base)
+    if base is None:
+        print(
+            "could not resolve merge-base against origin/main or main; pass --base <ref> (fail closed).",
+            file=sys.stderr,
+        )
+        return 1
     arch = subprocess.run(
         ["ripwire", ".", "--arch=.ripwire_arch_rules"],
         cwd=args.repo_root,

@@ -387,6 +387,29 @@ class ValidateSpeckitIntegrationIntegrity(unittest.TestCase):
 
 
 INTEGRATION_MANIFESTS = ('claude.manifest.json', 'codex.manifest.json', 'speckit.manifest.json')
+REQUIRED_CORE_SPECKIT_SKILLS = (
+    'speckit-analyze',
+    'speckit-checklist',
+    'speckit-clarify',
+    'speckit-constitution',
+    'speckit-converge',
+    'speckit-implement',
+    'speckit-plan',
+    'speckit-specify',
+    'speckit-tasks',
+    'speckit-taskstoissues',
+)
+REQUIRED_MANIFEST_ENTRIES = {
+    'claude.manifest.json': tuple(f'.claude/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
+    'codex.manifest.json': tuple(f'.agents/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
+    'speckit.manifest.json': (
+        '.specify/scripts/bash/check-prerequisites.sh',
+        '.specify/scripts/bash/common.sh',
+        '.specify/templates/spec-template.md',
+        '.specify/templates/plan-template.md',
+        '.specify/templates/tasks-template.md',
+    ),
+}
 
 
 def _integration_state_errors(repo_root: Path) -> list[str]:
@@ -412,7 +435,11 @@ def _manifest_hash_errors(repo_root: Path, name: str) -> list[str]:
     files = manifest.get('files') if isinstance(manifest, dict) else None
     if not isinstance(files, dict) or not files:
         return [f'.specify/integrations/{name} has empty or invalid files map']
-    errors: list[str] = []
+    errors = [
+        f'{name}: missing required manifest entry {req}'
+        for req in REQUIRED_MANIFEST_ENTRIES.get(name, ())
+        if req not in files
+    ]
     for rel_path, expected_sha in sorted(files.items()):
         target = repo_root / rel_path
         if not target.is_file():
@@ -436,35 +463,44 @@ def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
 
 
-def generated_merge_patterns(text: str) -> list[str]:
-    patterns: list[str] = []
+def merge_attribute_rules(text: str) -> list[tuple[str, str]]:
+    """Return ordered (pattern, merge_attr) pairs for every rule setting or resetting merge."""
+    rules: list[tuple[str, str]] = []
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith('#'):
             continue
         parts = stripped.split()
-        if len(parts) >= 2 and 'merge=generated' in parts[1:]:
-            patterns.append(parts[0])
-    return patterns
+        if len(parts) < 2:
+            continue
+        for token in parts[1:]:
+            if token == 'merge' or token == '-merge' or token.startswith('merge='):
+                rules.append((parts[0], token))
+    return rules
 
 
-def path_covered_by_generated_merge(path: str, patterns: list[str]) -> bool:
+def _pattern_matches_path(path: str, pattern: str) -> bool:
     normalized = path.rstrip('/')
-    for pattern in patterns:
-        if pattern == normalized:
-            return True
-        if pattern.endswith('/**') and normalized == pattern[:-3]:
-            return True
-        if pattern.endswith('/**') and normalized.startswith(pattern[:-2]):
-            return True
-        if fnmatch.fnmatch(normalized, pattern):
-            return True
-    return False
+    if pattern == normalized:
+        return True
+    if pattern.endswith('/**'):
+        prefix = pattern[:-3]
+        return normalized == prefix or normalized.startswith(prefix + '/')
+    return fnmatch.fnmatch(normalized, pattern)
+
+
+def path_covered_by_generated_merge(path: str, rules: list[tuple[str, str]]) -> bool:
+    """Last matching merge rule wins (matching git check-attr semantics)."""
+    effective: str | None = None
+    for pattern, attr in rules:
+        if _pattern_matches_path(path, pattern):
+            effective = attr
+    return effective == 'merge=generated'
 
 
 def missing_generated_merge_paths(text: str, check_paths: tuple[str, ...]) -> list[str]:
-    patterns = generated_merge_patterns(text)
-    return [path for path in check_paths if not path_covered_by_generated_merge(path, patterns)]
+    rules = merge_attribute_rules(text)
+    return [path for path in check_paths if not path_covered_by_generated_merge(path, rules)]
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
@@ -513,6 +549,12 @@ class ValidateProcessGitattributes(unittest.TestCase):
             self.assertEqual(
                 missing_generated_merge_paths('dist/** merge=generated\n', ('dist', '.claude-plugin/marketplace.json')),
                 ['.claude-plugin/marketplace.json'],
+            )
+        with self.subTest(msg='later bare merge override clears merge=generated coverage'):
+            overridden = 'speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n'
+            self.assertEqual(
+                missing_generated_merge_paths(overridden, ('speckit-pro/codex-agents/a.toml',)),
+                ['speckit-pro/codex-agents/a.toml'],
             )
 
 

@@ -45,6 +45,12 @@ class CheckRipwireQualityTests(unittest.TestCase):
         self.assertIn("--arch failed", joined)
         self.assertIn("missing regressions=", joined)
 
+    def test_missing_baseline_fails_closed(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(GATE.resolve_base_ref(Path(tmp), None))
+            self.assertEqual(GATE.resolve_base_ref(Path(tmp), "abc123"), "abc123")
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
