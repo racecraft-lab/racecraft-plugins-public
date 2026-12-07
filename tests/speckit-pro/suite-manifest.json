@@ -35,6 +35,7 @@
         { "path": "tests/speckit-pro/layer1-structural/validate-payload-contracts.py", "label": "validate-payload-contracts" },
         { "path": "tests/speckit-pro/layer1-structural/validate-plugin-metadata.py", "label": "validate-plugin-metadata", "typesafe_jev_only": true },
         { "path": "tests/speckit-pro/layer1-structural/validate-plugin-payload-hygiene.py", "label": "validate-plugin-payload-hygiene" },
+        { "path": "tests/speckit-pro/layer1-structural/validate-python-runtime-contracts.py", "label": "validate-python-runtime-contracts", "typesafe_jev_only": true },
         { "path": "tests/speckit-pro/layer1-structural/validate-skill-contracts.py", "label": "validate-skill-contracts", "typesafe_jev_only": true },
         { "path": "tests/speckit-pro/layer1-structural/validate-spec-index-helper-contract.py", "label": "validate-spec-index-helper-contract" },
         { "path": "tests/speckit-pro/layer1-structural/validate-spec-templates-and-extensions.py", "label": "validate-spec-templates-and-extensions" },

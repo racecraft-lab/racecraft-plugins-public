@@ -235,6 +235,138 @@ class ValidateMarketplaceEntries(unittest.TestCase):
                     with self.subTest(msg=f'{name} Codex source is local'):
                         self.assertEqual('local', (entry.get('source') or {}).get('source'))
 
+
+PLUGIN_FILTER_JSONPATH_RE = re.compile(
+    r'^\$\.plugins\[\?\(@\.name=="([^"]+)"\)\]\.([A-Za-z0-9_]+)$'
+)
+SIMPLE_JSONPATH_RE = re.compile(r'^\$\.([A-Za-z0-9_]+)$')
+
+
+def discover_plugin_packages(repo_root: Path) -> dict[str, Path]:
+    """Discover top-level plugin packages carrying a .claude-plugin/plugin.json manifest."""
+    packages: dict[str, Path] = {}
+    skip = {'dist', 'tests', 'docs-site', 'scripts', '.git', '.worktrees', 'node_modules'}
+    for child in sorted(repo_root.iterdir()):
+        if not child.is_dir() or child.name in skip or child.name.startswith('.'):
+            continue
+        for manifest in (
+            child / '.claude-plugin' / 'plugin.json',
+            child / 'plugin' / '.claude-plugin' / 'plugin.json',
+        ):
+            if manifest.is_file():
+                packages[child.name] = manifest
+                break
+    return packages
+
+
+def _read_jsonpath_value(document: object, jsonpath: str) -> str | None:
+    simple = SIMPLE_JSONPATH_RE.match(jsonpath)
+    if simple is not None and isinstance(document, dict):
+        val = document.get(simple.group(1))
+        return val if isinstance(val, str) else None
+    filtered = PLUGIN_FILTER_JSONPATH_RE.match(jsonpath)
+    if filtered is not None and isinstance(document, dict):
+        plugin_name, field = filtered.groups()
+        plugins = document.get('plugins')
+        if isinstance(plugins, list):
+            for entry in plugins:
+                if isinstance(entry, dict) and entry.get('name') == plugin_name:
+                    val = entry.get(field)
+                    return val if isinstance(val, str) else None
+    return None
+
+
+def release_config_parity_errors(repo_root: Path) -> list[str]:
+    """Enforce 5-way parity across plugin dirs, release-please config/manifest, and both marketplaces."""
+    errors: list[str] = []
+    discovered = discover_plugin_packages(repo_root)
+    if not discovered:
+        return ['no top-level plugin packages discovered']
+    config_path = repo_root / 'release-please-config.json'
+    manifest_path = repo_root / '.release-please-manifest.json'
+    claude_market = repo_root / '.claude-plugin' / 'marketplace.json'
+    codex_market = repo_root / '.agents' / 'plugins' / 'marketplace.json'
+    for required in (config_path, manifest_path, claude_market, codex_market):
+        if not required.is_file():
+            errors.append(f'missing required release file: {required.relative_to(repo_root).as_posix()}')
+    if errors:
+        return errors
+
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    packages = config.get('packages', {}) if isinstance(config, dict) else {}
+    claude_names = set(entries_by_name(json.loads(claude_market.read_text(encoding='utf-8'))))
+    codex_names = set(entries_by_name(json.loads(codex_market.read_text(encoding='utf-8'))))
+
+    discovered_set = set(discovered)
+    package_set = set(packages)
+    manifest_set = set(manifest)
+
+    for missing in sorted(discovered_set - package_set):
+        errors.append(f'plugin {missing} missing from release-please-config.json packages')
+    for missing in sorted(discovered_set - manifest_set):
+        errors.append(f'plugin {missing} missing from .release-please-manifest.json')
+    for missing in sorted(discovered_set - claude_names):
+        errors.append(f'plugin {missing} missing from .claude-plugin/marketplace.json')
+    for missing in sorted(discovered_set - codex_names):
+        errors.append(f'plugin {missing} missing from .agents/plugins/marketplace.json')
+    for extra in sorted(package_set - manifest_set):
+        errors.append(f'release-please-config.json package {extra} missing from .release-please-manifest.json')
+    for extra in sorted(manifest_set - package_set):
+        errors.append(f'.release-please-manifest.json key {extra} missing from release-please-config.json')
+
+    for pkg_name, pkg_cfg in sorted(packages.items()):
+        expected_version = manifest.get(pkg_name)
+        if not isinstance(expected_version, str) or not validate_codex_plugin_SEMVER_RE.match(expected_version):
+            errors.append(f'.release-please-manifest.json[{pkg_name}] is not semver: {expected_version!r}')
+            continue
+        for extra in pkg_cfg.get('extra-files', []):
+            if not isinstance(extra, dict) or extra.get('type') != 'json':
+                continue
+            raw_path = extra.get('path', '')
+            jsonpath = extra.get('jsonpath', '')
+            target = (repo_root / raw_path.lstrip('/')) if raw_path.startswith('/') else (repo_root / pkg_name / raw_path)
+            if not target.is_file():
+                errors.append(f'{pkg_name} extra-file missing: {target.relative_to(repo_root).as_posix()}')
+                continue
+            actual = _read_jsonpath_value(json.loads(target.read_text(encoding='utf-8')), jsonpath)
+            if actual != expected_version:
+                errors.append(
+                    f'{pkg_name} version mismatch at {target.relative_to(repo_root).as_posix()} ({jsonpath}): '
+                    f'expected {expected_version!r}, got {actual!r}'
+                )
+    return errors
+
+
+class ValidateReleaseConfigParity(unittest.TestCase):
+    """Replaces the manual plugin-release-auditor checklist with a Layer 1 gate."""
+
+    def test_repository_plugin_release_parity(self) -> None:
+        errors = release_config_parity_errors(REPO_ROOT)
+        with self.subTest(msg='all plugin dirs, release-please manifests, and marketplaces agree'):
+            self.assertEqual(errors, [], '\n'.join(errors))
+
+    def test_silent_gap_plugin_missing_from_release_please_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'demo-plugin' / '.claude-plugin').mkdir(parents=True)
+            (root / 'demo-plugin' / '.claude-plugin' / 'plugin.json').write_text(
+                json.dumps({'name': 'demo-plugin'}),
+                encoding='utf-8',
+            )
+            (root / 'release-please-config.json').write_text(json.dumps({'packages': {}}), encoding='utf-8')
+            (root / '.release-please-manifest.json').write_text(json.dumps({}), encoding='utf-8')
+            (root / '.claude-plugin').mkdir(parents=True)
+            (root / '.claude-plugin' / 'marketplace.json').write_text(json.dumps({'plugins': []}), encoding='utf-8')
+            (root / '.agents' / 'plugins').mkdir(parents=True)
+            (root / '.agents' / 'plugins' / 'marketplace.json').write_text(json.dumps({'plugins': []}), encoding='utf-8')
+            errors = release_config_parity_errors(root)
+        self.assertIn('plugin demo-plugin missing from release-please-config.json packages', errors)
+        self.assertIn('plugin demo-plugin missing from .release-please-manifest.json', errors)
+        self.assertIn('plugin demo-plugin missing from .claude-plugin/marketplace.json', errors)
+        self.assertIn('plugin demo-plugin missing from .agents/plugins/marketplace.json', errors)
+
+
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     return run_counted(suite, label="validate-plugin-metadata")

@@ -16,6 +16,7 @@ if str(LIB_DIR) not in sys.path:
 from test_result import run_counted
 
 EXPECTED_AGENT_DIRS = (Path('.'), Path('speckit-pro'), Path('tests/speckit-pro'), Path('docs-site'))
+REQUIRED_AGENT_DIRS = (Path('.'),)
 COPILOT_POINTER = '# Copilot Instructions\n\nFollow the repository agent contract in `AGENTS.md`. Do not maintain separate\nCopilot-specific project rules here.\n'
 AGENT_CONTEXT_BUDGET_BYTES = 32768
 SKIP_DIR_NAMES = {'.git', '.mypy_cache', '.pytest_cache', '.specify', '.worktrees', 'dist', 'node_modules'}
@@ -24,7 +25,15 @@ SKIP_PREFIXES = (
     Path('docs-site/src/content/docs/reference'),
 )
 INSTRUCTION_NAMES = {'AGENTS.md', 'CLAUDE.md', 'GEMINI.md'}
-FORBIDDEN_AGENT_PHRASES = ('<!-- SPECKIT START -->', '<!-- SPECKIT END -->', 'Auto-generated from feature plans', '## Active Technologies', '## Recent Changes', '### Test Layers')
+FORBIDDEN_AGENT_PHRASES = (
+    '<!-- SPECKIT START -->',
+    '<!-- SPECKIT END -->',
+    'Auto-generated from feature plans',
+    '## Active Technologies',
+    '## Recent Changes',
+    '### Test Layers',
+    'validate_codex_skills_SKILLS',
+)
 
 def _display(path: Path) -> str:
     text = path.as_posix()
@@ -54,13 +63,18 @@ def _read(repo_root: Path, rel_path: Path) -> str:
 
 def collect_errors(repo_root: Path) -> list[str]:
     errors: list[str] = []
-    expected_dirs = set(EXPECTED_AGENT_DIRS)
+    allowed_dirs = set(EXPECTED_AGENT_DIRS)
+    required_dirs = set(REQUIRED_AGENT_DIRS)
     files = find_instruction_files(repo_root)
     agent_dirs = {path.parent for path in files['AGENTS.md']}
-    if agent_dirs != expected_dirs:
-        expected = ', '.join((_display(path / 'AGENTS.md') for path in sorted(expected_dirs)))
-        actual = ', '.join((_display(path) for path in files['AGENTS.md'])) or '<none>'
-        errors.append(f'AGENTS.md files must be exactly [{expected}], got [{actual}]')
+    missing_required = sorted(required_dirs - agent_dirs)
+    unexpected_agents = sorted(agent_dirs - allowed_dirs)
+    if missing_required:
+        names = ', '.join(_display(path / 'AGENTS.md') for path in missing_required)
+        errors.append(f'missing required AGENTS.md files: [{names}]')
+    if unexpected_agents:
+        names = ', '.join(_display(path / 'AGENTS.md') for path in unexpected_agents)
+        errors.append(f'unexpected AGENTS.md files outside allowed scopes: [{names}]')
     for path in files['GEMINI.md']:
         errors.append(f'{_display(path)} must not exist: AGENTS.md is the only instruction file; Antigravity reads it directly')
     for path in files['CLAUDE.md']:

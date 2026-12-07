@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import fnmatch
 import json
 import hashlib
 import re
 import stat
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -18,6 +20,7 @@ for _import_root in (LIB_DIR, PLUGIN_ROOT):
     if str(_import_root) not in sys.path:
         sys.path.insert(0, str(_import_root))
 
+from script_loader import load_script
 from test_result import run_counted
 from host_skill_views import host_skill_root
 
@@ -346,7 +349,123 @@ class ValidateSpecifyExtensions(unittest.TestCase):
                 self.assertIn(command, registered_commands)
         self.check_verify_extension(extensions)
 
+    def test_speckit_integration_manifests_and_constitution_integrity(self) -> None:
+        errors = speckit_integration_integrity_errors(REPO_ROOT)
+        with self.subTest(msg='GitHub Spec Kit integration manifests match disk SHA-256 and constitution exists'):
+            self.assertEqual(errors, [], '\n'.join(errors))
+
+    def test_speckit_integration_integrity_detects_missing_and_mutated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            integrations = root / '.specify' / 'integrations'
+            integrations.mkdir(parents=True)
+            (root / '.specify' / 'integration.json').write_text(
+                json.dumps({'installed_integrations': ['claude', 'codex']}),
+                encoding='utf-8',
+            )
+            good_file = root / '.claude' / 'skills' / 'speckit-plan' / 'SKILL.md'
+            good_file.parent.mkdir(parents=True)
+            good_file.write_text('mutated\n', encoding='utf-8')
+            (integrations / 'claude.manifest.json').write_text(
+                json.dumps({'files': {'.claude/skills/speckit-plan/SKILL.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            (integrations / 'codex.manifest.json').write_text(
+                json.dumps({'files': {'.agents/skills/speckit-plan/SKILL.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            (integrations / 'speckit.manifest.json').write_text(
+                json.dumps({'files': {'.specify/templates/plan-template.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            errors = speckit_integration_integrity_errors(root)
+        joined = '\n'.join(errors)
+        self.assertIn('.claude/skills/speckit-plan/SKILL.md', joined)
+        self.assertIn('.agents/skills/speckit-plan/SKILL.md', joined)
+        self.assertIn('.specify/memory/constitution.md', joined)
+
+
+INTEGRATION_MANIFESTS = ('claude.manifest.json', 'codex.manifest.json', 'speckit.manifest.json')
+
+
+def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
+    """Verify Spec Kit integration manifests (SHA-256) and constitution exist intact."""
+    errors: list[str] = []
+    integration_json = repo_root / '.specify' / 'integration.json'
+    if not integration_json.is_file():
+        errors.append('missing .specify/integration.json')
+    else:
+        try:
+            state = json.loads(integration_json.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f'unreadable .specify/integration.json: {exc}')
+        else:
+            installed = set(state.get('installed_integrations', [])) if isinstance(state, dict) else set()
+            for expected in ('claude', 'codex'):
+                if expected not in installed:
+                    errors.append(f'.specify/integration.json missing integration: {expected}')
+
+    for name in INTEGRATION_MANIFESTS:
+        manifest_path = repo_root / '.specify' / 'integrations' / name
+        if not manifest_path.is_file():
+            errors.append(f'missing .specify/integrations/{name}')
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f'unreadable .specify/integrations/{name}: {exc}')
+            continue
+        files = manifest.get('files') if isinstance(manifest, dict) else None
+        if not isinstance(files, dict) or not files:
+            errors.append(f'.specify/integrations/{name} has empty or invalid files map')
+            continue
+        for rel_path, expected_sha in sorted(files.items()):
+            target = repo_root / rel_path
+            if not target.is_file():
+                errors.append(f'{name}: missing pinned file {rel_path}')
+                continue
+            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                errors.append(f'{name}: SHA-256 mismatch for {rel_path}')
+
+    constitution = repo_root / '.specify' / 'memory' / 'constitution.md'
+    if not constitution.is_file() or not constitution.read_text(encoding='utf-8').strip():
+        errors.append('missing or empty .specify/memory/constitution.md')
+    return errors
+
+
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
+
+
+def generated_merge_patterns(text: str) -> list[str]:
+    patterns: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and 'merge=generated' in parts[1:]:
+            patterns.append(parts[0])
+    return patterns
+
+
+def path_covered_by_generated_merge(path: str, patterns: list[str]) -> bool:
+    normalized = path.rstrip('/')
+    for pattern in patterns:
+        if pattern == normalized:
+            return True
+        if pattern.endswith('/**') and normalized == pattern[:-3]:
+            return True
+        if pattern.endswith('/**') and normalized.startswith(pattern[:-2]):
+            return True
+        if fnmatch.fnmatch(normalized, pattern):
+            return True
+    return False
+
+
+def missing_generated_merge_paths(text: str, check_paths: tuple[str, ...]) -> list[str]:
+    patterns = generated_merge_patterns(text)
+    return [path for path in check_paths if not path_covered_by_generated_merge(path, patterns)]
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
@@ -381,6 +500,21 @@ class ValidateProcessGitattributes(unittest.TestCase):
             self.assertFalse(rules_scoped('**/* linguist-generated=true\n'))
         with self.subTest(msg='rule for a dir ending in .process (foo.process/) fails — not the .process/ dir'):
             self.assertFalse(rules_scoped('**/foo.process/** linguist-generated=true\n'))
+
+    def test_generated_merge_driver_covers_refresh_worktree_paths(self) -> None:
+        refresh = load_script(
+            'refresh_release_artifacts_for_gitattributes',
+            REPO_ROOT / 'scripts' / 'refresh-release-artifacts.py',
+        )
+        content = GITATTRIBUTES.read_text(encoding='utf-8')
+        missing = missing_generated_merge_paths(content, tuple(refresh.CHECK_WORKTREE_PATHS))
+        with self.subTest(msg='every CHECK_WORKTREE_PATHS entry has a merge=generated rule'):
+            self.assertEqual(missing, [], f'missing merge=generated rules in .gitattributes: {missing}')
+        with self.subTest(msg='missing merge=generated rule is rejected'):
+            self.assertEqual(
+                missing_generated_merge_paths('dist/** merge=generated\n', ('dist', '.claude-plugin/marketplace.json')),
+                ['.claude-plugin/marketplace.json'],
+            )
 
 
 def main() -> int:
