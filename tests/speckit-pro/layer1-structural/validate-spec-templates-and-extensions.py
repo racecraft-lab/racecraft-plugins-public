@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_ROOT = REPO_ROOT / "speckit-pro"
@@ -471,21 +472,24 @@ def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
 
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
 _WORKTREE_SKIP_PARTS = frozenset({'.git', '__pycache__', '.DS_Store'})
-_MERGE_RESET_TOKENS = frozenset({'merge', '-merge', '!merge', 'binary'})
+_GIT_ENV_STRIP = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'})
 _GENERATED_MERGE_OVERRIDE_CASES = (
     ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
     ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
     ('.claude-plugin/marketplace.json merge=generated\n.claude-plugin/marketplace.json !merge\n', '.claude-plugin/marketplace.json'),
     ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n"dist/speckit-pro.tgz" -merge\n', 'dist'),
+    ('dist/** merge=generated\n[attr]nomerge -merge\ndist/speckit-pro.tgz nomerge\n', 'dist'),
     ('dist/** merge=generated\nspeckit-pro.tgz -merge\n', 'dist'),
     ('dist/** merge=generated\n*/speckit-pro.tgz -merge\n', 'dist'),
     ('dist/** merge=generated\n**/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n**/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\ndist/*/speckit-pro.tgz merge=generated\n', 'dist'),
     ('dist/** merge=generated\n*.tgz binary\n', 'dist'),
 )
 
 
-def _is_merge_reset_token(token: str) -> bool:
-    return token in _MERGE_RESET_TOKENS or (token.startswith('merge=') and token != 'merge=generated')
+def _is_regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
 
 
 def _entry_gitattributes(repo_root: Path, raw_entry: str) -> list[Path]:
@@ -493,29 +497,37 @@ def _entry_gitattributes(repo_root: Path, raw_entry: str) -> list[Path]:
     candidates = [parent / '.gitattributes' for parent in target.parents if parent == repo_root or repo_root in parent.parents]
     if target.is_dir():
         candidates.extend(sorted(p for p in target.rglob('.gitattributes') if '.git' not in p.parts))
-    return [path for path in candidates if path.is_file()]
+    return [path for path in candidates if _is_regular_file(path)]
 
 
 def _gitattributes_files_for(repo_root: Path, check_paths: tuple[str, ...]) -> list[Path]:
     paths: list[Path] = []
     root_attr = repo_root / '.gitattributes'
-    if root_attr.is_file():
+    if _is_regular_file(root_attr):
         paths.append(root_attr)
     for raw_entry in check_paths:
         paths.extend(_entry_gitattributes(repo_root, raw_entry))
     return list(dict.fromkeys(paths))
 
 
-def _reset_patterns_from_file(repo_root: Path, attr_file: Path) -> list[tuple[str, str]]:
+def _parse_gitattributes_pattern(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith('#') or stripped.startswith('[attr]'):
+        return None
+    if stripped.startswith('"'):
+        match = re.match(r'^"((?:\\.|[^"\\])*)"\s+\S', stripped)
+        return re.sub(r'\\(.)', r'\1', match.group(1)) if match else None
+    parts = stripped.split()
+    return parts[0] if len(parts) >= 2 else None
+
+
+def _rule_patterns_from_file(repo_root: Path, attr_file: Path) -> list[tuple[str, str]]:
     rel_dir = attr_file.parent.relative_to(repo_root).as_posix()
     patterns: list[tuple[str, str]] = []
     for line in attr_file.read_text(encoding='utf-8').splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        parts = stripped.split()
-        if len(parts) >= 2 and any(_is_merge_reset_token(tok) for tok in parts[1:]):
-            patterns.append((rel_dir, parts[0]))
+        pattern = _parse_gitattributes_pattern(line)
+        if pattern is not None:
+            patterns.append((rel_dir, pattern))
     return patterns
 
 
@@ -525,7 +537,7 @@ def _instantiate_glob(segment: str) -> str:
     return value.replace('**', 'x').replace('*', 'x').replace('?', 'x')
 
 
-def _starstar_witnesses(entry: str, entry_parts: list[str], pat_parts: list[str]) -> list[str]:
+def _starstar_witnesses(entry: str, entry_parts: list[str], pat_parts: list[str], deep_dir: str) -> list[str]:
     idx = pat_parts.index('**')
     if idx > len(entry_parts):
         return []
@@ -533,11 +545,11 @@ def _starstar_witnesses(entry: str, entry_parts: list[str], pat_parts: list[str]
         return []
     tail = '/'.join(_instantiate_glob(p) for p in pat_parts[idx + 1:])
     if not tail:
-        return [f'{entry}/__generated_probe__']
-    return [f'{entry}/{tail}', f'{entry}/__nested__/{tail}']
+        return [f'{entry}/__generated_probe__', f'{entry}/{deep_dir}/__generated_probe__']
+    return [f'{entry}/{tail}', f'{entry}/__nested__/{tail}', f'{entry}/{deep_dir}/{tail}']
 
 
-def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str) -> list[str]:
+def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str, deep_dir: str) -> list[str]:
     pattern = raw_pattern.lstrip('/')
     if not pattern:
         return []
@@ -547,11 +559,11 @@ def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str) -> li
         if base != entry and not base.startswith(entry + '/'):
             return []
         name = _instantiate_glob(pattern)
-        return [f'{base}/{name}', f'{base}/__nested__/{name}']
+        return [f'{base}/{name}', f'{base}/__nested__/{name}', f'{base}/{deep_dir}/{name}']
     pat_parts = scoped.split('/')
     entry_parts = entry.split('/')
     if '**' in pat_parts:
-        witnesses = _starstar_witnesses(entry, entry_parts, pat_parts)
+        witnesses = _starstar_witnesses(entry, entry_parts, pat_parts, deep_dir)
         if witnesses:
             return witnesses
     prefix_len = len(entry_parts)
@@ -561,8 +573,10 @@ def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str) -> li
     return []
 
 
-def _dir_check_targets(repo_root: Path, entry: str, reset_patterns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+def _dir_check_targets(repo_root: Path, entry: str, rule_patterns: list[tuple[str, str]]) -> list[tuple[str, str]]:
     full_path = repo_root / entry
+    deep_depth = max((pat.count('/') for _, pat in rule_patterns), default=1) + 1
+    deep_dir = '/'.join(['__d__'] * deep_depth)
     files = [
         (entry, child.relative_to(repo_root).as_posix())
         for child in sorted(full_path.rglob('*'))
@@ -570,8 +584,9 @@ def _dir_check_targets(repo_root: Path, entry: str, reset_patterns: list[tuple[s
     ]
     files.append((entry, f'{entry}/__generated_probe__'))
     files.append((entry, f'{entry}/__nested__/__generated_probe__'))
-    for rel_dir, pat in reset_patterns:
-        for witness in _witness_paths_for_pattern(entry, rel_dir, pat):
+    files.append((entry, f'{entry}/{deep_dir}/__generated_probe__'))
+    for rel_dir, pat in rule_patterns:
+        for witness in _witness_paths_for_pattern(entry, rel_dir, pat, deep_dir):
             files.append((entry, witness))
     return files
 
@@ -579,14 +594,14 @@ def _dir_check_targets(repo_root: Path, entry: str, reset_patterns: list[tuple[s
 def _expand_worktree_check_targets(
     repo_root: Path,
     check_paths: tuple[str, ...],
-    reset_patterns: list[tuple[str, str]],
+    rule_patterns: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
     """Map each CHECK_WORKTREE_PATHS entry to (owner_entry, candidate_relpath) pairs."""
     targets: list[tuple[str, str]] = []
     for raw_entry in check_paths:
         entry = raw_entry.rstrip('/')
         if (repo_root / entry).is_dir():
-            targets.extend(_dir_check_targets(repo_root, entry, reset_patterns))
+            targets.extend(_dir_check_targets(repo_root, entry, rule_patterns))
         else:
             targets.append((entry, entry))
     return targets
@@ -597,7 +612,8 @@ def _git_merge_attributes(repo_root: Path, attr_files: list[Path], rel_paths: li
     if not rel_paths:
         return {}
     stdin_payload = '\0'.join(rel_paths) + '\0'
-    env = {**os.environ, 'GIT_ATTR_NOSYSTEM': '1'}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    env['GIT_ATTR_NOSYSTEM'] = '1'
     with tempfile.TemporaryDirectory() as tmp:
         isolated = Path(tmp)
         subprocess.run(['git', 'init', '-q', '--template='], cwd=isolated, env=env, check=True)
@@ -624,8 +640,8 @@ def _git_merge_attributes(repo_root: Path, attr_files: list[Path], rel_paths: li
 def missing_generated_merge_paths(repo_root: Path, check_paths: tuple[str, ...]) -> list[str]:
     """Return every entry in check_paths not fully covered by `merge=generated` in checked-in .gitattributes."""
     attr_files = _gitattributes_files_for(repo_root, check_paths)
-    reset_patterns = [item for af in attr_files for item in _reset_patterns_from_file(repo_root, af)]
-    targets = _expand_worktree_check_targets(repo_root, check_paths, reset_patterns)
+    rule_patterns = [item for af in attr_files for item in _rule_patterns_from_file(repo_root, af)]
+    targets = _expand_worktree_check_targets(repo_root, check_paths, rule_patterns)
     unique_paths = list(dict.fromkeys(candidate for _, candidate in targets))
     attrs = _git_merge_attributes(repo_root, attr_files, unique_paths)
     missing: list[str] = []
@@ -648,15 +664,22 @@ def _verify_gitattributes_fixtures(case: unittest.TestCase) -> None:
         for rules_text, target in _GENERATED_MERGE_OVERRIDE_CASES:
             (tmp_root / '.gitattributes').write_text(rules_text, encoding='utf-8')
             case.assertEqual(missing_generated_merge_paths(tmp_root, (target,)), [target])
-        # Clone-local .git/info/attributes cannot mask a checked-in reset.
+        # Clone-local .git/info/attributes (even with GIT_DIR inherited) cannot mask a checked-in exact reset.
         info_attrs = tmp_root / '.git' / 'info' / 'attributes'
         info_attrs.parent.mkdir(parents=True, exist_ok=True)
         info_attrs.write_text('dist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
-        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\nspeckit-pro.tgz -merge\n', encoding='utf-8')
-        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', encoding='utf-8')
+        with mock.patch.dict(os.environ, {'GIT_DIR': str(tmp_root / '.git')}):
+            case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
         # A later file-level restore in .gitattributes restores coverage cleanly.
         (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
         case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), [])
+        # A symlinked .gitattributes is ignored by Git and must not create false coverage.
+        target_file = tmp_root / 'external.attrs'
+        target_file.write_text('dist/** merge=generated\n', encoding='utf-8')
+        (tmp_root / '.gitattributes').unlink()
+        (tmp_root / '.gitattributes').symlink_to(target_file)
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
