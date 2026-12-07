@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import fnmatch
 import json
 import hashlib
+import os
 import re
 import stat
 import subprocess
@@ -469,6 +471,7 @@ def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
 
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
 _WORKTREE_SKIP_PARTS = frozenset({'.git', '__pycache__', '.DS_Store'})
+_MERGE_RESET_TOKENS = frozenset({'merge', '-merge', '!merge', 'binary'})
 _GENERATED_MERGE_OVERRIDE_CASES = (
     ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
     ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
@@ -476,10 +479,89 @@ _GENERATED_MERGE_OVERRIDE_CASES = (
     ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
     ('dist/** merge=generated\nspeckit-pro.tgz -merge\n', 'dist'),
     ('dist/** merge=generated\n*/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n**/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n*.tgz binary\n', 'dist'),
 )
 
 
-def _dir_check_targets(repo_root: Path, entry: str) -> list[tuple[str, str]]:
+def _is_merge_reset_token(token: str) -> bool:
+    return token in _MERGE_RESET_TOKENS or (token.startswith('merge=') and token != 'merge=generated')
+
+
+def _entry_gitattributes(repo_root: Path, raw_entry: str) -> list[Path]:
+    target = repo_root / raw_entry.rstrip('/')
+    candidates = [parent / '.gitattributes' for parent in target.parents if parent == repo_root or repo_root in parent.parents]
+    if target.is_dir():
+        candidates.extend(sorted(p for p in target.rglob('.gitattributes') if '.git' not in p.parts))
+    return [path for path in candidates if path.is_file()]
+
+
+def _gitattributes_files_for(repo_root: Path, check_paths: tuple[str, ...]) -> list[Path]:
+    paths: list[Path] = []
+    root_attr = repo_root / '.gitattributes'
+    if root_attr.is_file():
+        paths.append(root_attr)
+    for raw_entry in check_paths:
+        paths.extend(_entry_gitattributes(repo_root, raw_entry))
+    return list(dict.fromkeys(paths))
+
+
+def _reset_patterns_from_file(repo_root: Path, attr_file: Path) -> list[tuple[str, str]]:
+    rel_dir = attr_file.parent.relative_to(repo_root).as_posix()
+    patterns: list[tuple[str, str]] = []
+    for line in attr_file.read_text(encoding='utf-8').splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and any(_is_merge_reset_token(tok) for tok in parts[1:]):
+            patterns.append((rel_dir, parts[0]))
+    return patterns
+
+
+def _instantiate_glob(segment: str) -> str:
+    value = re.sub(r'\[[\^!][^\]]*\]', '_', segment)
+    value = re.sub(r'\[(.)[^\]]*\]', r'\1', value)
+    return value.replace('**', 'x').replace('*', 'x').replace('?', 'x')
+
+
+def _starstar_witnesses(entry: str, entry_parts: list[str], pat_parts: list[str]) -> list[str]:
+    idx = pat_parts.index('**')
+    if idx > len(entry_parts):
+        return []
+    if not all(fnmatch.fnmatchcase(entry_parts[i], pat_parts[i]) for i in range(idx)):
+        return []
+    tail = '/'.join(_instantiate_glob(p) for p in pat_parts[idx + 1:])
+    if not tail:
+        return [f'{entry}/__generated_probe__']
+    return [f'{entry}/{tail}', f'{entry}/__nested__/{tail}']
+
+
+def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str) -> list[str]:
+    pattern = raw_pattern.lstrip('/')
+    if not pattern:
+        return []
+    scoped = pattern if rel_dir == '.' else f'{rel_dir}/{pattern}'
+    if '/' not in pattern:
+        base = entry if rel_dir == '.' or entry.startswith(rel_dir + '/') else rel_dir
+        if base != entry and not base.startswith(entry + '/'):
+            return []
+        name = _instantiate_glob(pattern)
+        return [f'{base}/{name}', f'{base}/__nested__/{name}']
+    pat_parts = scoped.split('/')
+    entry_parts = entry.split('/')
+    if '**' in pat_parts:
+        witnesses = _starstar_witnesses(entry, entry_parts, pat_parts)
+        if witnesses:
+            return witnesses
+    prefix_len = len(entry_parts)
+    if len(pat_parts) > prefix_len and all(fnmatch.fnmatchcase(entry_parts[i], pat_parts[i]) for i in range(prefix_len)):
+        tail = '/'.join(_instantiate_glob(p) for p in pat_parts[prefix_len:])
+        return [f'{entry}/{tail}']
+    return []
+
+
+def _dir_check_targets(repo_root: Path, entry: str, reset_patterns: list[tuple[str, str]]) -> list[tuple[str, str]]:
     full_path = repo_root / entry
     files = [
         (entry, child.relative_to(repo_root).as_posix())
@@ -488,49 +570,64 @@ def _dir_check_targets(repo_root: Path, entry: str) -> list[tuple[str, str]]:
     ]
     files.append((entry, f'{entry}/__generated_probe__'))
     files.append((entry, f'{entry}/__nested__/__generated_probe__'))
+    for rel_dir, pat in reset_patterns:
+        for witness in _witness_paths_for_pattern(entry, rel_dir, pat):
+            files.append((entry, witness))
     return files
 
 
-def _expand_worktree_check_targets(repo_root: Path, check_paths: tuple[str, ...]) -> list[tuple[str, str]]:
+def _expand_worktree_check_targets(
+    repo_root: Path,
+    check_paths: tuple[str, ...],
+    reset_patterns: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
     """Map each CHECK_WORKTREE_PATHS entry to (owner_entry, candidate_relpath) pairs."""
     targets: list[tuple[str, str]] = []
     for raw_entry in check_paths:
         entry = raw_entry.rstrip('/')
         if (repo_root / entry).is_dir():
-            targets.extend(_dir_check_targets(repo_root, entry))
+            targets.extend(_dir_check_targets(repo_root, entry, reset_patterns))
         else:
             targets.append((entry, entry))
     return targets
 
 
-def _git_merge_attributes(repo_root: Path, rel_paths: list[str]) -> dict[str, str]:
-    """Resolve effective `merge` attributes via Git (`git check-attr --stdin -z merge`)."""
+def _git_merge_attributes(repo_root: Path, attr_files: list[Path], rel_paths: list[str]) -> dict[str, str]:
+    """Resolve effective `merge` attributes from checked-in .gitattributes only."""
     if not rel_paths:
         return {}
     stdin_payload = '\0'.join(rel_paths) + '\0'
-    completed = subprocess.run(
-        ['git', '-c', 'core.attributesFile=', 'check-attr', '--stdin', '-z', 'merge'],
-        cwd=repo_root,
-        input=stdin_payload.encode('utf-8'),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    env = {**os.environ, 'GIT_ATTR_NOSYSTEM': '1'}
+    with tempfile.TemporaryDirectory() as tmp:
+        isolated = Path(tmp)
+        subprocess.run(['git', 'init', '-q', '--template='], cwd=isolated, env=env, check=True)
+        for src in attr_files:
+            dst = isolated / src.relative_to(repo_root)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        completed = subprocess.run(
+            ['git', '-c', 'core.attributesFile=', 'check-attr', '--stdin', '-z', 'merge'],
+            cwd=isolated,
+            env=env,
+            input=stdin_payload.encode('utf-8'),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
     if completed.returncode != 0:
         detail = completed.stderr.decode('utf-8', errors='replace').strip()
         raise RuntimeError(f'git check-attr failed ({completed.returncode}): {detail}')
     tokens = completed.stdout.decode('utf-8', errors='replace').split('\0')
-    results: dict[str, str] = {}
-    for idx in range(0, len(tokens) - 2, 3):
-        results[tokens[idx]] = tokens[idx + 2]
-    return results
+    return {tokens[idx]: tokens[idx + 2] for idx in range(0, len(tokens) - 2, 3)}
 
 
 def missing_generated_merge_paths(repo_root: Path, check_paths: tuple[str, ...]) -> list[str]:
-    """Return every entry in check_paths not fully covered by `merge=generated` in Git."""
-    targets = _expand_worktree_check_targets(repo_root, check_paths)
+    """Return every entry in check_paths not fully covered by `merge=generated` in checked-in .gitattributes."""
+    attr_files = _gitattributes_files_for(repo_root, check_paths)
+    reset_patterns = [item for af in attr_files for item in _reset_patterns_from_file(repo_root, af)]
+    targets = _expand_worktree_check_targets(repo_root, check_paths, reset_patterns)
     unique_paths = list(dict.fromkeys(candidate for _, candidate in targets))
-    attrs = _git_merge_attributes(repo_root, unique_paths)
+    attrs = _git_merge_attributes(repo_root, attr_files, unique_paths)
     missing: list[str] = []
     seen: set[str] = set()
     for owner, candidate in targets:
@@ -538,6 +635,28 @@ def missing_generated_merge_paths(repo_root: Path, check_paths: tuple[str, ...])
             missing.append(owner)
             seen.add(owner)
     return missing
+
+
+def _verify_gitattributes_fixtures(case: unittest.TestCase) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        subprocess.run(['git', 'init', '-q', '--template='], cwd=tmp_root, check=True)
+        (tmp_root / 'dist').mkdir()
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\n', encoding='utf-8')
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist', '.claude-plugin/marketplace.json')), ['.claude-plugin/marketplace.json'])
+        # Overrides fail closed even when the matching artifact is absent on disk.
+        for rules_text, target in _GENERATED_MERGE_OVERRIDE_CASES:
+            (tmp_root / '.gitattributes').write_text(rules_text, encoding='utf-8')
+            case.assertEqual(missing_generated_merge_paths(tmp_root, (target,)), [target])
+        # Clone-local .git/info/attributes cannot mask a checked-in reset.
+        info_attrs = tmp_root / '.git' / 'info' / 'attributes'
+        info_attrs.parent.mkdir(parents=True, exist_ok=True)
+        info_attrs.write_text('dist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\nspeckit-pro.tgz -merge\n', encoding='utf-8')
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
+        # A later file-level restore in .gitattributes restores coverage cleanly.
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), [])
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
@@ -577,18 +696,7 @@ class ValidateProcessGitattributes(unittest.TestCase):
         refresh = load_script('refresh_release_artifacts_for_gitattributes', REPO_ROOT / 'scripts/refresh-release-artifacts.py')
         missing = missing_generated_merge_paths(REPO_ROOT, tuple(refresh.CHECK_WORKTREE_PATHS))
         self.assertEqual(missing, [], f'missing merge=generated rules in .gitattributes: {missing}')
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_root = Path(tmp)
-            subprocess.run(['git', 'init', '-q'], cwd=tmp_root, check=True)
-            (tmp_root / 'dist').mkdir()
-            (tmp_root / 'dist' / 'speckit-pro.tgz').write_bytes(b'')
-            (tmp_root / '.gitattributes').write_text('dist/** merge=generated\n', encoding='utf-8')
-            self.assertEqual(missing_generated_merge_paths(tmp_root, ('dist', '.claude-plugin/marketplace.json')), ['.claude-plugin/marketplace.json'])
-            for rules_text, target in _GENERATED_MERGE_OVERRIDE_CASES:
-                (tmp_root / '.gitattributes').write_text(rules_text, encoding='utf-8')
-                self.assertEqual(missing_generated_merge_paths(tmp_root, (target,)), [target])
-            (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
-            self.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), [])
+        _verify_gitattributes_fixtures(self)
 
 
 def main() -> int:
