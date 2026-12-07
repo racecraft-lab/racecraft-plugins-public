@@ -18,7 +18,8 @@ from test_result import run_counted
 EXPECTED_AGENT_DIRS = (Path('.'), Path('speckit-pro'), Path('tests/speckit-pro'), Path('docs-site'))
 REQUIRED_AGENT_DIRS = (Path('.'),)
 COPILOT_POINTER = '# Copilot Instructions\n\nFollow the repository agent contract in `AGENTS.md`. Do not maintain separate\nCopilot-specific project rules here.\n'
-AGENT_CONTEXT_BUDGET_BYTES = 32768
+AGENT_CONTEXT_BUDGET_BYTES = 6144
+ROOT_AGENTS_MAX_LINES = 80
 SKIP_DIR_NAMES = {'.git', '.mypy_cache', '.pytest_cache', '.specify', '.worktrees', 'dist', 'node_modules'}
 SKIP_PREFIXES = (
     Path('.native-eval-output'),
@@ -86,6 +87,11 @@ def collect_errors(repo_root: Path) -> list[str]:
         for phrase in FORBIDDEN_AGENT_PHRASES:
             if phrase in text:
                 errors.append(f'{_display(path)} contains stale agent-context exhaust: {phrase}')
+    root_agents = repo_root / 'AGENTS.md'
+    if root_agents.is_file():
+        line_count = len(_read(repo_root, Path('AGENTS.md')).splitlines())
+        if line_count > ROOT_AGENTS_MAX_LINES:
+            errors.append(f'AGENTS.md is {line_count} lines, above {ROOT_AGENTS_MAX_LINES}')
     if total_bytes > AGENT_CONTEXT_BUDGET_BYTES:
         errors.append(f'AGENTS.md context is {total_bytes} bytes, above {AGENT_CONTEXT_BUDGET_BYTES}')
     copilot = repo_root / '.github' / 'copilot-instructions.md'

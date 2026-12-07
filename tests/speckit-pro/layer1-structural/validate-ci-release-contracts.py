@@ -510,36 +510,6 @@ class ValidatePrChecksSentinel(unittest.TestCase):
             self.assertEqual([], [path for path in allowlist if not (REPO_ROOT / path).is_file()])
             self.assertIn('follow_imports = silent', mypy_config)
             self.assertNotIn('mypy-ratchet', _job_block(content, 'validate-plugins'))
-        with self.subTest(msg='every new runner helper module is registered in mypy.ini'):
-            legacy_unchecked_helpers = frozenset(
-                {
-                    'speckit-pro/speckit_pro_runner/helpers/codex_capabilities.py',
-                    'speckit-pro/speckit_pro_runner/helpers/install.py',
-                    'speckit-pro/speckit_pro_runner/helpers/mutation.py',
-                    'speckit-pro/speckit_pro_runner/helpers/pr_emission.py',
-                    'speckit-pro/speckit_pro_runner/helpers/pr_packet.py',
-                    'speckit-pro/speckit_pro_runner/helpers/read_only.py',
-                    'speckit-pro/speckit_pro_runner/helpers/registry.py',
-                    'speckit-pro/speckit_pro_runner/helpers/route_policy.py',
-                }
-            )
-            helper_modules = {
-                path.relative_to(REPO_ROOT).as_posix()
-                for path in (REPO_ROOT / 'speckit-pro/speckit_pro_runner/helpers').glob('*.py')
-            }
-            allowlist_set = set(allowlist)
-            unregistered = sorted(helper_modules - allowlist_set - legacy_unchecked_helpers)
-            self.assertEqual(
-                [],
-                unregistered,
-                f'new runner helpers must be added to mypy.ini: {unregistered}',
-            )
-            already_checked = sorted(legacy_unchecked_helpers & allowlist_set)
-            self.assertEqual(
-                [],
-                already_checked,
-                f'remove typed helpers from legacy_unchecked_helpers once added to mypy.ini: {already_checked}',
-            )
         with self.subTest(msg='main pushes rerun the generated-artifact drift check'):
             main_check = MAIN_ARTIFACT_WORKFLOW_FILE.read_text(encoding='utf-8') if MAIN_ARTIFACT_WORKFLOW_FILE.is_file() else ''
             self.assertIn('  push:\n    branches: [main]\n', main_check)
@@ -1593,6 +1563,31 @@ class ValidateScaffoldPinMismatch(unittest.TestCase):
         self.assertIn('`older`, `newer` or `unreadable`', row)
 
 # yaml_syntax_sane is shared by both workflow owners and regression tests.
+
+class ValidateMypyHelperRatchet(unittest.TestCase):
+    LEGACY_UNCHECKED_HELPERS = frozenset(
+        {
+            'speckit-pro/speckit_pro_runner/helpers/codex_capabilities.py',
+            'speckit-pro/speckit_pro_runner/helpers/install.py',
+            'speckit-pro/speckit_pro_runner/helpers/mutation.py',
+            'speckit-pro/speckit_pro_runner/helpers/pr_emission.py',
+            'speckit-pro/speckit_pro_runner/helpers/pr_packet.py',
+            'speckit-pro/speckit_pro_runner/helpers/read_only.py',
+            'speckit-pro/speckit_pro_runner/helpers/registry.py',
+            'speckit-pro/speckit_pro_runner/helpers/route_policy.py',
+        }
+    )
+
+    def test_every_new_runner_helper_is_in_mypy_allowlist(self) -> None:
+        mypy_config = (REPO_ROOT / 'mypy.ini').read_text(encoding='utf-8')
+        allowlist = set(re.findall('(?m)^    (\\S+\\.py),?$', mypy_config))
+        helper_modules = {
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in (REPO_ROOT / 'speckit-pro/speckit_pro_runner/helpers').glob('*.py')
+        }
+        self.assertEqual([], sorted(helper_modules - allowlist - self.LEGACY_UNCHECKED_HELPERS))
+        self.assertEqual([], sorted(self.LEGACY_UNCHECKED_HELPERS & allowlist))
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])

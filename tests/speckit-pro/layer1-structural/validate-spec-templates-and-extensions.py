@@ -349,10 +349,11 @@ class ValidateSpecifyExtensions(unittest.TestCase):
                 self.assertIn(command, registered_commands)
         self.check_verify_extension(extensions)
 
+
+class ValidateSpeckitIntegrationIntegrity(unittest.TestCase):
+
     def test_speckit_integration_manifests_and_constitution_integrity(self) -> None:
-        errors = speckit_integration_integrity_errors(REPO_ROOT)
-        with self.subTest(msg='GitHub Spec Kit integration manifests match disk SHA-256 and constitution exists'):
-            self.assertEqual(errors, [], '\n'.join(errors))
+        self.assertEqual([], speckit_integration_integrity_errors(REPO_ROOT))
 
     def test_speckit_integration_integrity_detects_missing_and_mutated_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,46 +389,44 @@ class ValidateSpecifyExtensions(unittest.TestCase):
 INTEGRATION_MANIFESTS = ('claude.manifest.json', 'codex.manifest.json', 'speckit.manifest.json')
 
 
-def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
-    """Verify Spec Kit integration manifests (SHA-256) and constitution exist intact."""
-    errors: list[str] = []
+def _integration_state_errors(repo_root: Path) -> list[str]:
     integration_json = repo_root / '.specify' / 'integration.json'
     if not integration_json.is_file():
-        errors.append('missing .specify/integration.json')
-    else:
-        try:
-            state = json.loads(integration_json.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f'unreadable .specify/integration.json: {exc}')
-        else:
-            installed = set(state.get('installed_integrations', [])) if isinstance(state, dict) else set()
-            for expected in ('claude', 'codex'):
-                if expected not in installed:
-                    errors.append(f'.specify/integration.json missing integration: {expected}')
+        return ['missing .specify/integration.json']
+    try:
+        state = json.loads(integration_json.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f'unreadable .specify/integration.json: {exc}']
+    installed = set(state.get('installed_integrations', [])) if isinstance(state, dict) else set()
+    return [f'.specify/integration.json missing integration: {name}' for name in ('claude', 'codex') if name not in installed]
 
+
+def _manifest_hash_errors(repo_root: Path, name: str) -> list[str]:
+    manifest_path = repo_root / '.specify' / 'integrations' / name
+    if not manifest_path.is_file():
+        return [f'missing .specify/integrations/{name}']
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f'unreadable .specify/integrations/{name}: {exc}']
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or not files:
+        return [f'.specify/integrations/{name} has empty or invalid files map']
+    errors: list[str] = []
+    for rel_path, expected_sha in sorted(files.items()):
+        target = repo_root / rel_path
+        if not target.is_file():
+            errors.append(f'{name}: missing pinned file {rel_path}')
+        elif hashlib.sha256(target.read_bytes()).hexdigest() != expected_sha:
+            errors.append(f'{name}: SHA-256 mismatch for {rel_path}')
+    return errors
+
+
+def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
+    """Verify Spec Kit integration manifests (SHA-256) and constitution exist intact."""
+    errors = _integration_state_errors(repo_root)
     for name in INTEGRATION_MANIFESTS:
-        manifest_path = repo_root / '.specify' / 'integrations' / name
-        if not manifest_path.is_file():
-            errors.append(f'missing .specify/integrations/{name}')
-            continue
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f'unreadable .specify/integrations/{name}: {exc}')
-            continue
-        files = manifest.get('files') if isinstance(manifest, dict) else None
-        if not isinstance(files, dict) or not files:
-            errors.append(f'.specify/integrations/{name} has empty or invalid files map')
-            continue
-        for rel_path, expected_sha in sorted(files.items()):
-            target = repo_root / rel_path
-            if not target.is_file():
-                errors.append(f'{name}: missing pinned file {rel_path}')
-                continue
-            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-            if actual_sha != expected_sha:
-                errors.append(f'{name}: SHA-256 mismatch for {rel_path}')
-
+        errors.extend(_manifest_hash_errors(repo_root, name))
     constitution = repo_root / '.specify' / 'memory' / 'constitution.md'
     if not constitution.is_file() or not constitution.read_text(encoding='utf-8').strip():
         errors.append('missing or empty .specify/memory/constitution.md')

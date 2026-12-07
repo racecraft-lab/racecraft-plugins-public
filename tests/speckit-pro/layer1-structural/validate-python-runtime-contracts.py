@@ -52,30 +52,48 @@ def _iter_python_files(repo_root: Path, roots: tuple[Path, ...]) -> list[Path]:
             continue
         for path in sorted(base.rglob("*.py")):
             rel = path.relative_to(repo_root)
-            if any(part in SKIP_DIR_NAMES for part in rel.parts):
-                continue
-            found.append(path)
+            if not any(part in SKIP_DIR_NAMES for part in rel.parts):
+                found.append(path)
     return found
+
+
+def _parsed_python_files(
+    repo_root: Path,
+    roots: tuple[Path, ...],
+) -> tuple[list[tuple[str, ast.AST]], list[str]]:
+    parsed: list[tuple[str, ast.AST]] = []
+    errors: list[str] = []
+    for path in _iter_python_files(repo_root, roots):
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            errors.append(f"{rel}: unable to parse Python source: {exc}")
+        else:
+            parsed.append((rel, tree))
+    return parsed, errors
+
+
+def _top_level_imports(tree: ast.AST) -> list[tuple[int, str]]:
+    imports: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend((node.lineno, alias.name.split(".", 1)[0]) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imports.append((node.lineno, node.module.split(".", 1)[0]))
+    return imports
 
 
 def discover_local_modules(repo_root: Path) -> set[str]:
     """Top-level Python module and package names authored inside the repository."""
     names: set[str] = set()
-    search_roots = (*STDLIB_SCAN_ROOTS, Path("scripts"))
-    for rel_root in search_roots:
-        base = repo_root / rel_root
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*.py"):
-            rel = path.relative_to(repo_root)
-            if any(part in SKIP_DIR_NAMES for part in rel.parts):
-                continue
-            names.add(path.stem)
-            parent = path.parent
-            if parent != repo_root and (parent / "__init__.py").is_file():
-                names.add(parent.name)
-            if parent.name == "lib":
-                names.add("lib")
+    for path in _iter_python_files(repo_root, (*STDLIB_SCAN_ROOTS, Path("scripts"))):
+        names.add(path.stem)
+        parent = path.parent
+        if parent != repo_root and (parent / "__init__.py").is_file():
+            names.add(parent.name)
+        if parent.name == "lib":
+            names.add("lib")
     return names
 
 
@@ -89,24 +107,13 @@ def non_stdlib_import_errors(
     allowed = sys.stdlib_module_names | (
         discover_local_modules(repo_root) if local_modules is None else local_modules
     )
-    errors: list[str] = []
-    for path in _iter_python_files(repo_root, roots):
-        rel = path.relative_to(repo_root).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-            errors.append(f"{rel}: unable to parse Python source: {exc}")
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".", 1)[0]
-                    if top not in allowed:
-                        errors.append(f"{rel}:{node.lineno}: non-stdlib import '{top}'")
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                top = node.module.split(".", 1)[0]
-                if top not in allowed:
-                    errors.append(f"{rel}:{node.lineno}: non-stdlib import '{top}'")
+    parsed, errors = _parsed_python_files(repo_root, roots)
+    for rel, tree in parsed:
+        errors.extend(
+            f"{rel}:{lineno}: non-stdlib import '{top}'"
+            for lineno, top in _top_level_imports(tree)
+            if top not in allowed
+        )
     return errors
 
 
@@ -115,14 +122,8 @@ def fixed_tmp_path_errors(
     roots: tuple[Path, ...] = TEMP_PATH_SCAN_ROOTS,
 ) -> list[str]:
     """Return errors for hardcoded fixed filenames under /tmp/ in runtime code."""
-    errors: list[str] = []
-    for path in _iter_python_files(repo_root, roots):
-        rel = path.relative_to(repo_root).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-            errors.append(f"{rel}: unable to parse Python source: {exc}")
-            continue
+    parsed, errors = _parsed_python_files(repo_root, roots)
+    for rel, tree in parsed:
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 match = FIXED_TMP_RE.search(node.value)
@@ -133,47 +134,45 @@ def fixed_tmp_path_errors(
     return errors
 
 
+def _scan_synthetic_file(rel_path: str, source: str, scanner) -> list[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        target = root / rel_path
+        target.parent.mkdir(parents=True)
+        target.write_text(source, encoding="utf-8")
+        return scanner(root)
+
+
 class ValidatePythonRuntimeContracts(unittest.TestCase):
 
-    def test_third_party_import_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "speckit-pro" / "example.py"
-            target.parent.mkdir(parents=True)
-            target.write_text("import yaml\nfrom requests import get\n", encoding="utf-8")
-            errors = non_stdlib_import_errors(root)
+    def test_synthetic_violations_are_rejected(self) -> None:
         self.assertEqual(
-            errors,
+            _scan_synthetic_file(
+                "speckit-pro/example.py",
+                "import yaml\nfrom requests import get\n",
+                non_stdlib_import_errors,
+            ),
             [
                 "speckit-pro/example.py:1: non-stdlib import 'yaml'",
                 "speckit-pro/example.py:2: non-stdlib import 'requests'",
             ],
         )
-
-    def test_fixed_tmp_literal_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "scripts" / "example.py"
-            target.parent.mkdir(parents=True)
-            target.write_text(
-                "BAD = '/tmp/shared-cache.json'\nOK = '/tmp'\n",
-                encoding="utf-8",
-            )
-            errors = fixed_tmp_path_errors(root)
         self.assertEqual(
-            errors,
+            _scan_synthetic_file(
+                "scripts/example.py",
+                "BAD = '/tmp/shared-cache.json'\nOK = '/tmp'\n",
+                fixed_tmp_path_errors,
+            ),
             ["scripts/example.py:1: hardcoded fixed /tmp path '/tmp/shared-cache.json'"],
         )
 
-    def test_shipped_and_default_suite_python_uses_stdlib_only(self) -> None:
-        errors = non_stdlib_import_errors(REPO_ROOT)
+    def test_repository_runtime_contracts_hold(self) -> None:
+        import_errors = non_stdlib_import_errors(REPO_ROOT)
         with self.subTest(msg="no non-stdlib imports in shipped code or default suite"):
-            self.assertEqual(errors, [], "\n".join(errors))
-
-    def test_shipped_and_repo_scripts_avoid_fixed_tmp_paths(self) -> None:
-        errors = fixed_tmp_path_errors(REPO_ROOT)
+            self.assertEqual(import_errors, [], "\n".join(import_errors))
+        tmp_errors = fixed_tmp_path_errors(REPO_ROOT)
         with self.subTest(msg="no hardcoded fixed /tmp paths in runtime code"):
-            self.assertEqual(errors, [], "\n".join(errors))
+            self.assertEqual(tmp_errors, [], "\n".join(tmp_errors))
 
 
 def main() -> int:
