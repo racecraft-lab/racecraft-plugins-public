@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import fnmatch
 import json
 import hashlib
+import os
 import re
 import stat
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_ROOT = REPO_ROOT / "speckit-pro"
@@ -18,6 +23,7 @@ for _import_root in (LIB_DIR, PLUGIN_ROOT):
     if str(_import_root) not in sys.path:
         sys.path.insert(0, str(_import_root))
 
+from script_loader import load_script
 from test_result import run_counted
 from host_skill_views import host_skill_root
 
@@ -346,7 +352,334 @@ class ValidateSpecifyExtensions(unittest.TestCase):
                 self.assertIn(command, registered_commands)
         self.check_verify_extension(extensions)
 
+
+class ValidateSpeckitIntegrationIntegrity(unittest.TestCase):
+
+    def test_speckit_integration_manifests_and_constitution_integrity(self) -> None:
+        self.assertEqual([], speckit_integration_integrity_errors(REPO_ROOT))
+
+    def test_speckit_integration_integrity_detects_missing_and_mutated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            integrations = root / '.specify' / 'integrations'
+            integrations.mkdir(parents=True)
+            (root / '.specify' / 'integration.json').write_text(
+                json.dumps({'installed_integrations': ['claude', 'codex']}),
+                encoding='utf-8',
+            )
+            good_file = root / '.claude' / 'skills' / 'speckit-plan' / 'SKILL.md'
+            good_file.parent.mkdir(parents=True)
+            good_file.write_text('mutated\n', encoding='utf-8')
+            (integrations / 'claude.manifest.json').write_text(
+                json.dumps({'files': {'.claude/skills/speckit-plan/SKILL.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            (integrations / 'codex.manifest.json').write_text(
+                json.dumps({'files': {'.agents/skills/speckit-plan/SKILL.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            (integrations / 'speckit.manifest.json').write_text(
+                json.dumps({'files': {'.specify/templates/plan-template.md': '0' * 64}}),
+                encoding='utf-8',
+            )
+            errors = speckit_integration_integrity_errors(root)
+        joined = '\n'.join(errors)
+        self.assertIn('.claude/skills/speckit-plan/SKILL.md', joined)
+        self.assertIn('.agents/skills/speckit-plan/SKILL.md', joined)
+        self.assertIn('.specify/memory/constitution.md', joined)
+
+
+INTEGRATION_MANIFESTS = ('claude.manifest.json', 'codex.manifest.json', 'speckit.manifest.json')
+REQUIRED_CORE_SPECKIT_SKILLS = (
+    'speckit-analyze',
+    'speckit-checklist',
+    'speckit-clarify',
+    'speckit-constitution',
+    'speckit-converge',
+    'speckit-implement',
+    'speckit-plan',
+    'speckit-specify',
+    'speckit-tasks',
+    'speckit-taskstoissues',
+)
+REQUIRED_MANIFEST_ENTRIES = {
+    'claude.manifest.json': tuple(f'.claude/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
+    'codex.manifest.json': tuple(f'.agents/skills/{name}/SKILL.md' for name in REQUIRED_CORE_SPECKIT_SKILLS),
+    'speckit.manifest.json': (
+        '.specify/.gitignore',
+        '.specify/scripts/bash/check-prerequisites.sh',
+        '.specify/scripts/bash/common.sh',
+        '.specify/scripts/bash/create-new-feature.sh',
+        '.specify/scripts/bash/resolve-template.sh',
+        '.specify/scripts/bash/setup-plan.sh',
+        '.specify/scripts/bash/setup-tasks.sh',
+        '.specify/templates/checklist-template.md',
+        '.specify/templates/constitution-template.md',
+        '.specify/templates/plan-template.md',
+        '.specify/templates/spec-template.md',
+        '.specify/templates/tasks-template.md',
+    ),
+}
+
+
+def _integration_state_errors(repo_root: Path) -> list[str]:
+    integration_json = repo_root / '.specify' / 'integration.json'
+    if not integration_json.is_file():
+        return ['missing .specify/integration.json']
+    try:
+        state = json.loads(integration_json.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f'unreadable .specify/integration.json: {exc}']
+    installed = set(state.get('installed_integrations', [])) if isinstance(state, dict) else set()
+    return [f'.specify/integration.json missing integration: {name}' for name in ('claude', 'codex') if name not in installed]
+
+
+def _manifest_hash_errors(repo_root: Path, name: str) -> list[str]:
+    manifest_path = repo_root / '.specify' / 'integrations' / name
+    if not manifest_path.is_file():
+        return [f'missing .specify/integrations/{name}']
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f'unreadable .specify/integrations/{name}: {exc}']
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or not files:
+        return [f'.specify/integrations/{name} has empty or invalid files map']
+    errors = [
+        f'{name}: missing required manifest entry {req}'
+        for req in REQUIRED_MANIFEST_ENTRIES.get(name, ())
+        if req not in files
+    ]
+    for rel_path, expected_sha in sorted(files.items()):
+        target = repo_root / rel_path
+        if not target.is_file():
+            errors.append(f'{name}: missing pinned file {rel_path}')
+        elif hashlib.sha256(target.read_bytes()).hexdigest() != expected_sha:
+            errors.append(f'{name}: SHA-256 mismatch for {rel_path}')
+    return errors
+
+
+def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
+    """Verify Spec Kit integration manifests (SHA-256) and constitution exist intact."""
+    errors = _integration_state_errors(repo_root)
+    for name in INTEGRATION_MANIFESTS:
+        errors.extend(_manifest_hash_errors(repo_root, name))
+    constitution = repo_root / '.specify' / 'memory' / 'constitution.md'
+    if not constitution.is_file() or not constitution.read_text(encoding='utf-8').strip():
+        errors.append('missing or empty .specify/memory/constitution.md')
+    return errors
+
+
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
+_WORKTREE_SKIP_PARTS = frozenset({'.git', '__pycache__', '.DS_Store'})
+_GIT_ENV_STRIP = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'})
+_GENERATED_MERGE_OVERRIDE_CASES = (
+    ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
+    ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
+    ('.claude-plugin/marketplace.json merge=generated\n.claude-plugin/marketplace.json !merge\n', '.claude-plugin/marketplace.json'),
+    ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n"dist/speckit-pro.tgz" -merge\n', 'dist'),
+    ('dist/** merge=generated\n[attr]nomerge -merge\ndist/speckit-pro.tgz nomerge\n', 'dist'),
+    ('dist/** merge=generated\nspeckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n*/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n**/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n**/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\ndist/*/speckit-pro.tgz merge=generated\n', 'dist'),
+    ('dist/** merge=generated\n*.tgz binary\n', 'dist'),
+)
+
+
+def _is_regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _entry_gitattributes(repo_root: Path, raw_entry: str) -> list[Path]:
+    target = repo_root / raw_entry.rstrip('/')
+    candidates = [parent / '.gitattributes' for parent in target.parents if parent == repo_root or repo_root in parent.parents]
+    if target.is_dir():
+        candidates.extend(sorted(p for p in target.rglob('.gitattributes') if '.git' not in p.parts))
+    return [path for path in candidates if _is_regular_file(path)]
+
+
+def _gitattributes_files_for(repo_root: Path, check_paths: tuple[str, ...]) -> list[Path]:
+    paths: list[Path] = []
+    root_attr = repo_root / '.gitattributes'
+    if _is_regular_file(root_attr):
+        paths.append(root_attr)
+    for raw_entry in check_paths:
+        paths.extend(_entry_gitattributes(repo_root, raw_entry))
+    return list(dict.fromkeys(paths))
+
+
+def _parse_gitattributes_pattern(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith('#') or stripped.startswith('[attr]'):
+        return None
+    if stripped.startswith('"'):
+        match = re.match(r'^"((?:\\.|[^"\\])*)"\s+\S', stripped)
+        return re.sub(r'\\(.)', r'\1', match.group(1)) if match else None
+    parts = stripped.split()
+    return parts[0] if len(parts) >= 2 else None
+
+
+def _rule_patterns_from_file(repo_root: Path, attr_file: Path) -> list[tuple[str, str]]:
+    rel_dir = attr_file.parent.relative_to(repo_root).as_posix()
+    patterns: list[tuple[str, str]] = []
+    for line in attr_file.read_text(encoding='utf-8').splitlines():
+        pattern = _parse_gitattributes_pattern(line)
+        if pattern is not None:
+            patterns.append((rel_dir, pattern))
+    return patterns
+
+
+def _instantiate_glob(segment: str) -> str:
+    value = re.sub(r'\[[\^!][^\]]*\]', '_', segment)
+    value = re.sub(r'\[(.)[^\]]*\]', r'\1', value)
+    return value.replace('**', 'x').replace('*', 'x').replace('?', 'x')
+
+
+def _starstar_witnesses(entry: str, entry_parts: list[str], pat_parts: list[str], deep_dir: str) -> list[str]:
+    idx = pat_parts.index('**')
+    if idx > len(entry_parts):
+        return []
+    if not all(fnmatch.fnmatchcase(entry_parts[i], pat_parts[i]) for i in range(idx)):
+        return []
+    tail = '/'.join(_instantiate_glob(p) for p in pat_parts[idx + 1:])
+    if not tail:
+        return [f'{entry}/__generated_probe__', f'{entry}/{deep_dir}/__generated_probe__']
+    return [f'{entry}/{tail}', f'{entry}/__nested__/{tail}', f'{entry}/{deep_dir}/{tail}']
+
+
+def _witness_paths_for_pattern(entry: str, rel_dir: str, raw_pattern: str, deep_dir: str) -> list[str]:
+    pattern = raw_pattern.lstrip('/')
+    if not pattern:
+        return []
+    scoped = pattern if rel_dir == '.' else f'{rel_dir}/{pattern}'
+    if '/' not in pattern:
+        base = entry if rel_dir == '.' or entry.startswith(rel_dir + '/') else rel_dir
+        if base != entry and not base.startswith(entry + '/'):
+            return []
+        name = _instantiate_glob(pattern)
+        return [f'{base}/{name}', f'{base}/__nested__/{name}', f'{base}/{deep_dir}/{name}']
+    pat_parts = scoped.split('/')
+    entry_parts = entry.split('/')
+    if '**' in pat_parts:
+        witnesses = _starstar_witnesses(entry, entry_parts, pat_parts, deep_dir)
+        if witnesses:
+            return witnesses
+    prefix_len = len(entry_parts)
+    if len(pat_parts) > prefix_len and all(fnmatch.fnmatchcase(entry_parts[i], pat_parts[i]) for i in range(prefix_len)):
+        tail = '/'.join(_instantiate_glob(p) for p in pat_parts[prefix_len:])
+        return [f'{entry}/{tail}']
+    return []
+
+
+def _dir_check_targets(repo_root: Path, entry: str, rule_patterns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    full_path = repo_root / entry
+    deep_depth = max((pat.count('/') for _, pat in rule_patterns), default=1) + 1
+    deep_dir = '/'.join(['__d__'] * deep_depth)
+    files = [
+        (entry, child.relative_to(repo_root).as_posix())
+        for child in sorted(full_path.rglob('*'))
+        if child.is_file() and _WORKTREE_SKIP_PARTS.isdisjoint(child.parts)
+    ]
+    files.append((entry, f'{entry}/__generated_probe__'))
+    files.append((entry, f'{entry}/__nested__/__generated_probe__'))
+    files.append((entry, f'{entry}/{deep_dir}/__generated_probe__'))
+    for rel_dir, pat in rule_patterns:
+        for witness in _witness_paths_for_pattern(entry, rel_dir, pat, deep_dir):
+            files.append((entry, witness))
+    return files
+
+
+def _expand_worktree_check_targets(
+    repo_root: Path,
+    check_paths: tuple[str, ...],
+    rule_patterns: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Map each CHECK_WORKTREE_PATHS entry to (owner_entry, candidate_relpath) pairs."""
+    targets: list[tuple[str, str]] = []
+    for raw_entry in check_paths:
+        entry = raw_entry.rstrip('/')
+        if (repo_root / entry).is_dir():
+            targets.extend(_dir_check_targets(repo_root, entry, rule_patterns))
+        else:
+            targets.append((entry, entry))
+    return targets
+
+
+def _git_merge_attributes(repo_root: Path, attr_files: list[Path], rel_paths: list[str]) -> dict[str, str]:
+    """Resolve effective `merge` attributes from checked-in .gitattributes only."""
+    if not rel_paths:
+        return {}
+    stdin_payload = '\0'.join(rel_paths) + '\0'
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    env['GIT_ATTR_NOSYSTEM'] = '1'
+    with tempfile.TemporaryDirectory() as tmp:
+        isolated = Path(tmp)
+        subprocess.run(['git', 'init', '-q', '--template='], cwd=isolated, env=env, check=True)
+        for src in attr_files:
+            dst = isolated / src.relative_to(repo_root)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        completed = subprocess.run(
+            ['git', '-c', 'core.attributesFile=', 'check-attr', '--stdin', '-z', 'merge'],
+            cwd=isolated,
+            env=env,
+            input=stdin_payload.encode('utf-8'),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'git check-attr failed ({completed.returncode}): {detail}')
+    tokens = completed.stdout.decode('utf-8', errors='replace').split('\0')
+    return {tokens[idx]: tokens[idx + 2] for idx in range(0, len(tokens) - 2, 3)}
+
+
+def missing_generated_merge_paths(repo_root: Path, check_paths: tuple[str, ...]) -> list[str]:
+    """Return every entry in check_paths not fully covered by `merge=generated` in checked-in .gitattributes."""
+    attr_files = _gitattributes_files_for(repo_root, check_paths)
+    rule_patterns = [item for af in attr_files for item in _rule_patterns_from_file(repo_root, af)]
+    targets = _expand_worktree_check_targets(repo_root, check_paths, rule_patterns)
+    unique_paths = list(dict.fromkeys(candidate for _, candidate in targets))
+    attrs = _git_merge_attributes(repo_root, attr_files, unique_paths)
+    missing: list[str] = []
+    seen: set[str] = set()
+    for owner, candidate in targets:
+        if attrs.get(candidate) != 'generated' and owner not in seen:
+            missing.append(owner)
+            seen.add(owner)
+    return missing
+
+
+def _verify_gitattributes_fixtures(case: unittest.TestCase) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        subprocess.run(['git', 'init', '-q', '--template='], cwd=tmp_root, check=True)
+        (tmp_root / 'dist').mkdir()
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\n', encoding='utf-8')
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist', '.claude-plugin/marketplace.json')), ['.claude-plugin/marketplace.json'])
+        # Overrides fail closed even when the matching artifact is absent on disk.
+        for rules_text, target in _GENERATED_MERGE_OVERRIDE_CASES:
+            (tmp_root / '.gitattributes').write_text(rules_text, encoding='utf-8')
+            case.assertEqual(missing_generated_merge_paths(tmp_root, (target,)), [target])
+        # Clone-local .git/info/attributes (even with GIT_DIR inherited) cannot mask a checked-in exact reset.
+        info_attrs = tmp_root / '.git' / 'info' / 'attributes'
+        info_attrs.parent.mkdir(parents=True, exist_ok=True)
+        info_attrs.write_text('dist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', encoding='utf-8')
+        with mock.patch.dict(os.environ, {'GIT_DIR': str(tmp_root / '.git')}):
+            case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
+        # A later file-level restore in .gitattributes restores coverage cleanly.
+        (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), [])
+        # A symlinked .gitattributes is ignored by Git and must not create false coverage.
+        target_file = tmp_root / 'external.attrs'
+        target_file.write_text('dist/** merge=generated\n', encoding='utf-8')
+        (tmp_root / '.gitattributes').unlink()
+        (tmp_root / '.gitattributes').symlink_to(target_file)
+        case.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), ['dist'])
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
@@ -381,6 +714,12 @@ class ValidateProcessGitattributes(unittest.TestCase):
             self.assertFalse(rules_scoped('**/* linguist-generated=true\n'))
         with self.subTest(msg='rule for a dir ending in .process (foo.process/) fails — not the .process/ dir'):
             self.assertFalse(rules_scoped('**/foo.process/** linguist-generated=true\n'))
+
+    def test_generated_merge_driver_covers_refresh_worktree_paths(self) -> None:
+        refresh = load_script('refresh_release_artifacts_for_gitattributes', REPO_ROOT / 'scripts/refresh-release-artifacts.py')
+        missing = missing_generated_merge_paths(REPO_ROOT, tuple(refresh.CHECK_WORKTREE_PATHS))
+        self.assertEqual(missing, [], f'missing merge=generated rules in .gitattributes: {missing}')
+        _verify_gitattributes_fixtures(self)
 
 
 def main() -> int:

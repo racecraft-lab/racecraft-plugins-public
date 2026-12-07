@@ -1564,6 +1564,31 @@ class ValidateScaffoldPinMismatch(unittest.TestCase):
 
 # yaml_syntax_sane is shared by both workflow owners and regression tests.
 
+class ValidateMypyHelperRatchet(unittest.TestCase):
+    LEGACY_UNCHECKED_HELPERS = frozenset(
+        {
+            'speckit-pro/speckit_pro_runner/helpers/codex_capabilities.py',
+            'speckit-pro/speckit_pro_runner/helpers/install.py',
+            'speckit-pro/speckit_pro_runner/helpers/mutation.py',
+            'speckit-pro/speckit_pro_runner/helpers/pr_emission.py',
+            'speckit-pro/speckit_pro_runner/helpers/pr_packet.py',
+            'speckit-pro/speckit_pro_runner/helpers/read_only.py',
+            'speckit-pro/speckit_pro_runner/helpers/registry.py',
+            'speckit-pro/speckit_pro_runner/helpers/route_policy.py',
+        }
+    )
+
+    def test_every_new_runner_helper_is_in_mypy_allowlist(self) -> None:
+        mypy_config = (REPO_ROOT / 'mypy.ini').read_text(encoding='utf-8')
+        allowlist = set(re.findall('(?m)^    (\\S+\\.py),?$', mypy_config))
+        helper_modules = {
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in (REPO_ROOT / 'speckit-pro/speckit_pro_runner/helpers').glob('*.py')
+        }
+        self.assertEqual([], sorted(helper_modules - allowlist - self.LEGACY_UNCHECKED_HELPERS))
+        self.assertEqual([], sorted(self.LEGACY_UNCHECKED_HELPERS & allowlist))
+
+
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     return run_counted(suite, label="validate-ci-release-contracts")

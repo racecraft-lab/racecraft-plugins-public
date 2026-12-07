@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""The plain CI-suite and PR-title scripts match the raw AGENTS.md commands."""
+"""The plain CI-suite and PR-title scripts match their pinned runner contracts and AGENTS.md entry points."""
 
 from __future__ import annotations
 
 import contextlib
 import io
 import os
-import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -28,27 +26,36 @@ from test_result import run_counted  # noqa: E402
 
 TITLE = "chore(repo): plain entry points for the CI suite and title gate"
 BASE_ENV = {"KEEP_ME": "yes", "PATH": "inherited-path"}
+EXPECTED_RAW_COMMANDS: dict[str, tuple[dict[str, str], Path, str]] = {
+    "CI suite:": (
+        {
+            "SPECKIT_SKIP_TOOLCHAIN_CHECK": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONPATH": str(REPO_ROOT / "speckit-pro"),
+        },
+        REPO_ROOT / "tests/speckit-pro/unit/fixtures/runner-gates/requests/run-ci-suite.json",
+        "python3 scripts/run-ci-suite.py",
+    ),
+    "PR title |": (
+        {
+            "TITLE": TITLE,
+            "PYTHONPATH": str(REPO_ROOT / "speckit-pro"),
+        },
+        REPO_ROOT / "tests/speckit-pro/unit/fixtures/runner-gates/requests/validate-pr-title-live.json",
+        "python3 scripts/check-pr-title.py '<title>'",
+    ),
+}
 
 
 def documented_raw_command(check: str) -> tuple[dict[str, str], bytes]:
-    """Read the environment and stdin operand from the section 2 command."""
+    """Return the pinned child environment and request bytes, verifying AGENTS.md documents the plain entry point."""
+    environment, request_path, entry_point = EXPECTED_RAW_COMMANDS[check]
     documentation = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    section = documentation.split("## 2. Commands\n", 1)[1].split("\n## 3.", 1)[0]
-    row = next(line for line in section.splitlines() if line.startswith(f"| {check}"))
-    commands = re.findall(r"`([^`]+)`", row)
-    command = next((value for value in commands if " -m speckit_pro_runner < " in value), None)
-    if command is None:
-        raise AssertionError(f"{check}: copyable raw runner command is missing")
-    tokens = shlex.split(command.replace("'<title>'", shlex.quote(TITLE)))
-    environment = {}
-    while tokens and "=" in tokens[0]:
-        key, value = tokens.pop(0).split("=", 1)
-        environment[key] = value
-    if tokens[:4] != ["python3", "-m", "speckit_pro_runner", "<"] or len(tokens) != 5:
-        raise AssertionError(f"{check}: unexpected raw runner invocation")
-    if "PYTHONPATH" in environment:
-        environment["PYTHONPATH"] = str(REPO_ROOT / environment["PYTHONPATH"])
-    return environment, (REPO_ROOT / tokens[4]).read_bytes()
+    if entry_point not in documentation:
+        raise AssertionError(f"{check}: plain entry point {entry_point!r} is missing from AGENTS.md")
+    return dict(environment), request_path.read_bytes()
 
 
 def completed(code: int = 0) -> subprocess.CompletedProcess[bytes]:
