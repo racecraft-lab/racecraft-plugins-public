@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-import fnmatch
 import json
 import hashlib
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -468,58 +468,76 @@ def speckit_integration_integrity_errors(repo_root: Path) -> list[str]:
 
 
 GITATTRIBUTES = REPO_ROOT / '.gitattributes'
+_WORKTREE_SKIP_PARTS = frozenset({'.git', '__pycache__', '.DS_Store'})
+_GENERATED_MERGE_OVERRIDE_CASES = (
+    ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
+    ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
+    ('.claude-plugin/marketplace.json merge=generated\n.claude-plugin/marketplace.json !merge\n', '.claude-plugin/marketplace.json'),
+    ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\nspeckit-pro.tgz -merge\n', 'dist'),
+    ('dist/** merge=generated\n*/speckit-pro.tgz -merge\n', 'dist'),
+)
 
 
-MERGE_RESET_TOKENS = frozenset({'merge', '-merge', '!merge'})
+def _dir_check_targets(repo_root: Path, entry: str) -> list[tuple[str, str]]:
+    full_path = repo_root / entry
+    files = [
+        (entry, child.relative_to(repo_root).as_posix())
+        for child in sorted(full_path.rglob('*'))
+        if child.is_file() and _WORKTREE_SKIP_PARTS.isdisjoint(child.parts)
+    ]
+    files.append((entry, f'{entry}/__generated_probe__'))
+    files.append((entry, f'{entry}/__nested__/__generated_probe__'))
+    return files
 
 
-def merge_attribute_rules(text: str) -> list[tuple[str, str]]:
-    """Return ordered (pattern, merge_attr) pairs for every rule setting or resetting merge."""
-    rules: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        parts = stripped.split()
-        if len(parts) < 2:
-            continue
-        for token in parts[1:]:
-            if token in MERGE_RESET_TOKENS or token.startswith('merge='):
-                rules.append((parts[0], token))
-    return rules
+def _expand_worktree_check_targets(repo_root: Path, check_paths: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Map each CHECK_WORKTREE_PATHS entry to (owner_entry, candidate_relpath) pairs."""
+    targets: list[tuple[str, str]] = []
+    for raw_entry in check_paths:
+        entry = raw_entry.rstrip('/')
+        if (repo_root / entry).is_dir():
+            targets.extend(_dir_check_targets(repo_root, entry))
+        else:
+            targets.append((entry, entry))
+    return targets
 
 
-def _pattern_matches_path(path: str, pattern: str) -> bool:
-    normalized = path.rstrip('/')
-    if '/' not in pattern:
-        return fnmatch.fnmatch(Path(normalized).name, pattern)
-    if pattern == normalized:
-        return True
-    if pattern.endswith('/**'):
-        prefix = pattern[:-3]
-        return normalized == prefix or normalized.startswith(prefix + '/')
-    return fnmatch.fnmatch(normalized, pattern)
+def _git_merge_attributes(repo_root: Path, rel_paths: list[str]) -> dict[str, str]:
+    """Resolve effective `merge` attributes via Git (`git check-attr --stdin -z merge`)."""
+    if not rel_paths:
+        return {}
+    stdin_payload = '\0'.join(rel_paths) + '\0'
+    completed = subprocess.run(
+        ['git', '-c', 'core.attributesFile=', 'check-attr', '--stdin', '-z', 'merge'],
+        cwd=repo_root,
+        input=stdin_payload.encode('utf-8'),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'git check-attr failed ({completed.returncode}): {detail}')
+    tokens = completed.stdout.decode('utf-8', errors='replace').split('\0')
+    results: dict[str, str] = {}
+    for idx in range(0, len(tokens) - 2, 3):
+        results[tokens[idx]] = tokens[idx + 2]
+    return results
 
 
-def _rule_overrides_subtree(dir_path: str, pattern: str) -> bool:
-    prefix = dir_path.rstrip('/') + '/'
-    return pattern.startswith(prefix)
-
-
-def path_covered_by_generated_merge(path: str, rules: list[tuple[str, str]]) -> bool:
-    """Last matching merge rule wins (matching git check-attr, including basename and subtree resets)."""
-    effective: str | None = None
-    for pattern, attr in rules:
-        if _pattern_matches_path(path, pattern):
-            effective = attr
-        elif attr != 'merge=generated' and _rule_overrides_subtree(path, pattern):
-            effective = attr
-    return effective == 'merge=generated'
-
-
-def missing_generated_merge_paths(text: str, check_paths: tuple[str, ...]) -> list[str]:
-    rules = merge_attribute_rules(text)
-    return [path for path in check_paths if not path_covered_by_generated_merge(path, rules)]
+def missing_generated_merge_paths(repo_root: Path, check_paths: tuple[str, ...]) -> list[str]:
+    """Return every entry in check_paths not fully covered by `merge=generated` in Git."""
+    targets = _expand_worktree_check_targets(repo_root, check_paths)
+    unique_paths = list(dict.fromkeys(candidate for _, candidate in targets))
+    attrs = _git_merge_attributes(repo_root, unique_paths)
+    missing: list[str] = []
+    seen: set[str] = set()
+    for owner, candidate in targets:
+        if attrs.get(candidate) != 'generated' and owner not in seen:
+            missing.append(owner)
+            seen.add(owner)
+    return missing
 
 def rules_scoped(text: str) -> bool:
     """Return True iff EVERY ``linguist-generated`` line is scoped to a
@@ -556,28 +574,21 @@ class ValidateProcessGitattributes(unittest.TestCase):
             self.assertFalse(rules_scoped('**/foo.process/** linguist-generated=true\n'))
 
     def test_generated_merge_driver_covers_refresh_worktree_paths(self) -> None:
-        refresh = load_script(
-            'refresh_release_artifacts_for_gitattributes',
-            REPO_ROOT / 'scripts' / 'refresh-release-artifacts.py',
-        )
-        content = GITATTRIBUTES.read_text(encoding='utf-8')
-        missing = missing_generated_merge_paths(content, tuple(refresh.CHECK_WORKTREE_PATHS))
-        with self.subTest(msg='every CHECK_WORKTREE_PATHS entry has a merge=generated rule'):
-            self.assertEqual(missing, [], f'missing merge=generated rules in .gitattributes: {missing}')
-        with self.subTest(msg='missing merge=generated rule is rejected'):
-            self.assertEqual(
-                missing_generated_merge_paths('dist/** merge=generated\n', ('dist', '.claude-plugin/marketplace.json')),
-                ['.claude-plugin/marketplace.json'],
-            )
-        with self.subTest(msg='later bare, basename, !merge, and subtree overrides clear coverage'):
-            cases = (
-                ('speckit-pro/codex-agents/*.toml merge=generated\nspeckit-pro/codex-agents/a.toml merge\n', 'speckit-pro/codex-agents/a.toml'),
-                ('.claude-plugin/marketplace.json merge=generated\nmarketplace.json merge\n', '.claude-plugin/marketplace.json'),
-                ('.claude-plugin/marketplace.json merge=generated\n.claude-plugin/marketplace.json !merge\n', '.claude-plugin/marketplace.json'),
-                ('dist/** merge=generated\ndist/speckit-pro.tgz -merge\n', 'dist'),
-            )
-            for rules_text, target in cases:
-                self.assertEqual(missing_generated_merge_paths(rules_text, (target,)), [target])
+        refresh = load_script('refresh_release_artifacts_for_gitattributes', REPO_ROOT / 'scripts/refresh-release-artifacts.py')
+        missing = missing_generated_merge_paths(REPO_ROOT, tuple(refresh.CHECK_WORKTREE_PATHS))
+        self.assertEqual(missing, [], f'missing merge=generated rules in .gitattributes: {missing}')
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=tmp_root, check=True)
+            (tmp_root / 'dist').mkdir()
+            (tmp_root / 'dist' / 'speckit-pro.tgz').write_bytes(b'')
+            (tmp_root / '.gitattributes').write_text('dist/** merge=generated\n', encoding='utf-8')
+            self.assertEqual(missing_generated_merge_paths(tmp_root, ('dist', '.claude-plugin/marketplace.json')), ['.claude-plugin/marketplace.json'])
+            for rules_text, target in _GENERATED_MERGE_OVERRIDE_CASES:
+                (tmp_root / '.gitattributes').write_text(rules_text, encoding='utf-8')
+                self.assertEqual(missing_generated_merge_paths(tmp_root, (target,)), [target])
+            (tmp_root / '.gitattributes').write_text('dist/** merge=generated\ndist/speckit-pro.tgz -merge\ndist/speckit-pro.tgz merge=generated\n', encoding='utf-8')
+            self.assertEqual(missing_generated_merge_paths(tmp_root, ('dist',)), [])
 
 
 def main() -> int:
